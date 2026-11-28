@@ -96,9 +96,26 @@ export const App: React.FC = () => {
 		const handleExportDirChange = (e: any) => {
 			setCustomExportDir(e.detail || localStorage.getItem('bili_player_export_dir') || '')
 		}
+		const handleOpenExportTrack = (e: any) => {
+			if (e?.detail) {
+				setExportModalTrack(e.detail as Track)
+			}
+		}
+		const handleOpenBatchExport = (e: any) => {
+			if (e?.detail && Array.isArray(e.detail.tracks)) {
+				setBatchExportData({
+					title: e.detail.title || '视频分 P 合集',
+					tracks: e.detail.tracks,
+				})
+			}
+		}
 		window.addEventListener('bbplayer:export-dir-change', handleExportDirChange)
+		window.addEventListener('bbplayer:open-export-track', handleOpenExportTrack)
+		window.addEventListener('bbplayer:open-batch-export', handleOpenBatchExport)
 		return () => {
 			window.removeEventListener('bbplayer:export-dir-change', handleExportDirChange)
+			window.removeEventListener('bbplayer:open-export-track', handleOpenExportTrack)
+			window.removeEventListener('bbplayer:open-batch-export', handleOpenBatchExport)
 		}
 	}, [])
 

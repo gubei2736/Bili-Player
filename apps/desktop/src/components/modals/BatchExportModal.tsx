@@ -352,7 +352,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
 		totalSelected > 0 ? Math.round((processedCount / totalSelected) * 100) : 0
 
 	return createPortal(
-		<div className="fixed inset-0 z-[999] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm select-none">
+		<div className="fixed inset-0 z-[1005] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm select-none">
 			<div className="w-full max-w-xl rounded-2xl bg-[#0f1422] border border-white/10 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
 				{/* Modal Header */}
 				<div className="p-5 pb-3 border-b border-white/5 flex items-center justify-between">
