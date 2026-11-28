@@ -21,6 +21,9 @@ pub static PROXY_PORT: AtomicU16 = AtomicU16::new(0);
 static PROXY_TOKEN: OnceLock<String> = OnceLock::new();
 static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub const MAX_AUDIO_CACHE_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
+const STALE_PART_MAX_AGE_SECS: u64 = 30 * 60;
+
 const ALLOWED_ORIGINS: &[&str] = &[
     "http://tauri.localhost",
     "https://tauri.localhost",
@@ -118,6 +121,89 @@ fn build_cache_file_path(cache_dir: &std::path::Path, bvid: &str, cid: u64, qual
     match quality {
         Some(q) if q > 0 => cache_dir.join(format!("{}_{}_{}.m4s", bvid, cid, q)),
         _ => cache_dir.join(format!("{}_{}.m4s", bvid, cid)),
+    }
+}
+
+/// 同步清理孤儿 .part 临时文件，并按最近修改时间升序执行 LRU 淘汰以限制缓存总体积不超过上限
+pub fn enforce_audio_cache_limit_sync(
+    audio_cache_dir: &std::path::Path,
+    max_bytes: u64,
+    purge_all_parts: bool,
+) {
+    if !audio_cache_dir.exists() {
+        return;
+    }
+
+    let Ok(entries) = std::fs::read_dir(audio_cache_dir) else {
+        return;
+    };
+
+    let now = std::time::SystemTime::now();
+    let mut total_bytes: u64 = 0;
+    let mut cached_files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+
+        let path = entry.path();
+        let is_part = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".part"));
+
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+
+        if is_part {
+            let should_remove = purge_all_parts
+                || now
+                    .duration_since(modified)
+                    .map(|d| d.as_secs() > STALE_PART_MAX_AGE_SECS)
+                    .unwrap_or(false);
+            if should_remove {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        cached_files.push((path, len, modified));
+    }
+
+    if total_bytes <= max_bytes {
+        return;
+    }
+
+    // 最久未访问/更新的缓存文件排在前面优先淘汰
+    cached_files.sort_by_key(|(_, _, modified)| *modified);
+
+    let mut removed_count: usize = 0;
+    let mut freed_bytes: u64 = 0;
+
+    for (path, len, _) in cached_files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            removed_count += 1;
+            freed_bytes = freed_bytes.saturating_add(len);
+        }
+    }
+
+    if removed_count > 0 {
+        crate::window_ext::write_log_line(&format!(
+            "[StreamProxy Cache] LRU 自动淘汰 {} 个旧音频缓存，释放 {} 字节，当前剩余 {} 字节",
+            removed_count, freed_bytes, total_bytes
+        ));
     }
 }
 
@@ -253,6 +339,7 @@ pub struct ProxyState {
 #[derive(Deserialize)]
 pub struct ProxyParams {
     pub url: String,
+    pub backup_url: Option<String>,
     pub bvid: Option<String>,
     pub cid: Option<u64>,
     pub quality: Option<u32>,
@@ -377,7 +464,20 @@ async fn proxy_handler(
 ) -> Result<Response, (StatusCode, String)> {
     verify_proxy_token(params.token.as_deref())?;
 
-    if !is_allowed_bilibili_cdn_url(&params.url) {
+    let mut candidate_urls: Vec<String> = Vec::new();
+    for raw_opt in [Some(params.url.as_str()), params.backup_url.as_deref()] {
+        if let Some(raw) = raw_opt {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && is_allowed_bilibili_cdn_url(trimmed)
+                && !candidate_urls.iter().any(|u| u == trimmed)
+            {
+                candidate_urls.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if candidate_urls.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "仅允许代理合法的 B 站音频 CDN 地址".to_string()));
     }
 
@@ -400,6 +500,13 @@ async fn proxy_handler(
         let cid_val = params.cid.unwrap_or(0);
         let path = build_cache_file_path(&cache_dir, bvid, cid_val, params.quality);
         if path.exists() && fs::metadata(&path).await.map(|m| m.len() > 0).unwrap_or(false) {
+            // 仅对 audio_cache 内受管缓存文件刷新修改时间以维持 LRU 热度，不触碰用户本地目录
+            let touch_path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&touch_path) {
+                    let _ = f.set_modified(std::time::SystemTime::now());
+                }
+            });
             return serve_cached_file(path, &headers).await;
         }
         Some(path)
@@ -407,9 +514,9 @@ async fn proxy_handler(
         None
     };
 
-    let send_upstream = |client: &Client| {
+    let send_upstream = |client: &Client, target_url: &str| {
         let mut req = client
-            .get(&params.url)
+            .get(target_url)
             .header(header::REFERER, "https://www.bilibili.com/")
             .header(
                 header::USER_AGENT,
@@ -424,37 +531,73 @@ async fn proxy_handler(
     let custom_proxy_client = crate::http_client::build_custom_proxy_client_for_stream();
     let fallback_client = custom_proxy_client.as_ref().unwrap_or(&state.system_client);
 
-    let upstream = match send_upstream(&state.direct_client).await {
-        Ok(res) if res.status().is_success() || res.status().as_u16() == 206 => res,
-        Ok(res) => {
-            crate::window_ext::write_log_line(&format!(
-                "[StreamProxy WARNING] Direct request returned status {}. Checking proxy fallback...",
-                res.status()
-            ));
-            if let Ok(p_res) = send_upstream(fallback_client).await {
-                if p_res.status().is_success() || p_res.status().as_u16() == 206 {
-                    p_res
+    let mut chosen_upstream: Option<reqwest::Response> = None;
+    let mut last_error_detail = String::new();
+
+    for (idx, target_url) in candidate_urls.iter().enumerate() {
+        let candidate_res = match send_upstream(&state.direct_client, target_url).await {
+            Ok(res) if res.status().is_success() || res.status().as_u16() == 206 => Ok(res),
+            Ok(res) => {
+                crate::window_ext::write_log_line(&format!(
+                    "[StreamProxy WARNING] Direct request returned status {}. Checking proxy fallback...",
+                    res.status()
+                ));
+                if let Ok(p_res) = send_upstream(fallback_client, target_url).await {
+                    if p_res.status().is_success() || p_res.status().as_u16() == 206 {
+                        Ok(p_res)
+                    } else {
+                        Ok(res)
+                    }
                 } else {
-                    res
+                    Ok(res)
                 }
-            } else {
-                res
             }
-        }
-        Err(e) => {
-            crate::window_ext::write_log_line(&format!(
-                "[StreamProxy ERROR] Direct upstream request failed: {}. Trying proxy fallback...",
-                e
-            ));
-            match send_upstream(fallback_client).await {
-                Ok(p_res) => p_res,
-                Err(p_err) => {
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        format!("All upstream attempts failed: direct={}, proxy={}", e, p_err),
+            Err(e) => {
+                crate::window_ext::write_log_line(&format!(
+                    "[StreamProxy ERROR] Direct upstream request failed: {}. Trying proxy fallback...",
+                    e
+                ));
+                match send_upstream(fallback_client, target_url).await {
+                    Ok(p_res) => Ok(p_res),
+                    Err(p_err) => Err(format!("direct={}, proxy={}", e, p_err)),
+                }
+            }
+        };
+
+        let has_more = idx + 1 < candidate_urls.len();
+        match candidate_res {
+            Ok(res) if res.status().is_success() || res.status().as_u16() == 206 => {
+                chosen_upstream = Some(res);
+                break;
+            }
+            Ok(res) => {
+                if has_more {
+                    crate::window_ext::write_log_line(&format!(
+                        "[StreamProxy WARNING] CDN 节点返回 {}，切换至备用官方 CDN 地址",
+                        res.status()
+                    ));
+                }
+                chosen_upstream = Some(res);
+            }
+            Err(err_str) => {
+                last_error_detail = err_str;
+                if has_more {
+                    crate::window_ext::write_log_line(&format!(
+                        "[StreamProxy WARNING] CDN 节点请求失败 ({})，切换至备用官方 CDN 地址",
+                        last_error_detail
                     ));
                 }
             }
+        }
+    }
+
+    let upstream = match chosen_upstream {
+        Some(res) => res,
+        None => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("All upstream attempts failed: {}", last_error_detail),
+            ));
         }
     };
 
@@ -500,6 +643,7 @@ async fn proxy_handler(
         let mut upstream_stream = upstream.bytes_stream();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
 
+        let cleanup_dir = cache_dir.clone();
         tokio::spawn(async move {
             let mut file_opt = File::create(&part_path).await.ok();
             let mut aborted = false;
@@ -534,7 +678,17 @@ async fn proxy_handler(
                 let _ = f.flush().await;
                 drop(f);
                 if !aborted {
-                    let _ = fs::rename(&part_path, &cache_path).await;
+                    if fs::rename(&part_path, &cache_path).await.is_ok() {
+                        tokio::task::spawn_blocking(move || {
+                            enforce_audio_cache_limit_sync(
+                                &cleanup_dir,
+                                MAX_AUDIO_CACHE_BYTES,
+                                false,
+                            );
+                        });
+                    } else {
+                        let _ = fs::remove_file(&part_path).await;
+                    }
                 } else {
                     let _ = fs::remove_file(&part_path).await;
                 }
@@ -580,6 +734,12 @@ pub async fn start_proxy_server(
     cache_dir: std::path::PathBuf,
 ) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
     let _ = get_or_init_token();
+
+    // 启动时清理历史遗留的 .part 临时文件并执行一次 500MB LRU 容量巡检
+    let init_audio_cache_dir = cache_dir.join("audio_cache");
+    tokio::task::spawn_blocking(move || {
+        enforce_audio_cache_limit_sync(&init_audio_cache_dir, MAX_AUDIO_CACHE_BYTES, true);
+    });
 
     let direct_client = Client::builder()
         .no_proxy()
@@ -687,5 +847,49 @@ mod tests {
         assert!(!is_allowed_bilibili_cdn_url("file:///C:/Windows/win.ini"));
         assert!(!is_allowed_bilibili_cdn_url("https://evilbilivideo.com/fake.m4s"));
         assert!(!is_allowed_bilibili_cdn_url("https://user@upos-sz-mirrorcos.bilivideo.com/test.m4s"));
+    }
+
+    #[test]
+    fn test_enforce_audio_cache_limit_lru_and_parts() {
+        let unique = format!(
+            "bili_player_cache_lru_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let test_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&test_dir).expect("创建测试缓存目录失败");
+
+        let old_file = test_dir.join("BV1old_1_30280.m4s");
+        let mid_file = test_dir.join("BV1mid_2_30280.m4s");
+        let new_file = test_dir.join("BV1new_3_30280.m4s");
+        let part_file = test_dir.join("BV1tmp_4_30280.m4s.1.part");
+
+        let now = std::time::SystemTime::now();
+        let data = vec![b'a'; 200];
+
+        let write_with_age = |path: &std::path::Path, age_secs: u64| {
+            std::fs::write(path, &data).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.set_modified(now - std::time::Duration::from_secs(age_secs))
+                .unwrap();
+        };
+
+        write_with_age(&old_file, 120);
+        write_with_age(&mid_file, 60);
+        write_with_age(&new_file, 10);
+
+        std::fs::write(&part_file, b"partial").unwrap();
+
+        enforce_audio_cache_limit_sync(&test_dir, 450, true);
+
+        assert!(!part_file.exists(), "启动清理应移除残留 .part 临时文件");
+        assert!(!old_file.exists(), "超额后应淘汰时间戳最早的缓存文件");
+        assert!(mid_file.exists(), "较新的缓存文件应保留");
+        assert!(new_file.exists(), "最新的缓存文件应保留");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

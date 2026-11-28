@@ -197,6 +197,7 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 
 		try {
 			let streamUrl: string | null = null
+			let backupUrls: string[] = []
 			let finalCachedPath = cachedPath
 
 			if (track.source === 'bilibili') {
@@ -247,6 +248,7 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 
 				if (!finalCachedPath) {
 					streamUrl = streamRes.value.url
+					backupUrls = streamRes.value.backupUrls ?? []
 				}
 			}
 
@@ -263,6 +265,7 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 				params: {
 					cached_file_path: finalCachedPath,
 					stream_url: streamUrl,
+					backup_urls: backupUrls,
 					cache_save_path: null,
 					output_path: outputPath,
 					title: track.title,

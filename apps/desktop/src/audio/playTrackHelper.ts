@@ -37,6 +37,23 @@ async function getProxyInfo(): Promise<{ port: number; token: string } | null> {
 }
 
 /**
+ * 构建本地流媒体代理播放 URL，附带首选主地址与备用官方 CDN 地址以便异常自动回退。
+ */
+function buildStreamProxyUrl(
+	proxy: { port: number; token: string },
+	streamData: { url: string; backupUrls?: string[]; quality?: number },
+	bvid: string,
+	cid: number,
+): string {
+	const backupUrl = streamData.backupUrls?.find(
+		(u) => typeof u === 'string' && u.length > 0,
+	)
+	return `http://127.0.0.1:${proxy.port}/proxy?url=${encodeURIComponent(
+		streamData.url,
+	)}${backupUrl ? `&backup_url=${encodeURIComponent(backupUrl)}` : ''}&bvid=${bvid}&cid=${cid}&quality=${streamData.quality || 0}&token=${encodeURIComponent(proxy.token)}`
+}
+
+/**
  * 后台静默预加载音频流缓存（支持清晰度偏好智能匹配），使切歌时实现 0ms 秒播
  */
 export function prefetchPartStream(bvid: string, cid: number, nextTrack?: Track): void {
@@ -47,9 +64,7 @@ export function prefetchPartStream(bvid: string, cid: number, nextTrack?: Track)
 		if (cached.expireAt > Date.now() && nextTrack) {
 			getProxyInfo().then((proxy) => {
 				if (proxy) {
-					const proxyUrl = `http://127.0.0.1:${proxy.port}/proxy?url=${encodeURIComponent(
-						cached.streamData.url,
-					)}&bvid=${bvid}&cid=${cid}&quality=${cached.streamData.quality || 0}&token=${encodeURIComponent(proxy.token)}`
+					const proxyUrl = buildStreamProxyUrl(proxy, cached.streamData, bvid, cid)
 					let loudnessDeltaDb = 0
 					if (
 						cached.streamData.volume &&
@@ -113,9 +128,7 @@ export function prefetchPartStream(bvid: string, cid: number, nextTrack?: Track)
 				if (nextTrack) {
 					const proxy = await getProxyInfo()
 					if (proxy) {
-						const proxyUrl = `http://127.0.0.1:${proxy.port}/proxy?url=${encodeURIComponent(
-							res.value.url,
-						)}&bvid=${bvid}&cid=${cid}&quality=${res.value.quality || 0}&token=${encodeURIComponent(proxy.token)}`
+						const proxyUrl = buildStreamProxyUrl(proxy, res.value, bvid, cid)
 						let loudnessDeltaDb = 0
 						if (res.value.volume && typeof res.value.volume.measured_i === 'number') {
 							const target =
@@ -543,9 +556,7 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 
 			let proxyUrl = streamData.url
 			if (proxy) {
-				proxyUrl = `http://127.0.0.1:${proxy.port}/proxy?url=${encodeURIComponent(
-					streamData.url,
-				)}&bvid=${bvid}&cid=${cid}&quality=${streamData.quality || 0}&token=${encodeURIComponent(proxy.token)}`
+				proxyUrl = buildStreamProxyUrl(proxy, streamData, bvid, cid!)
 			} else {
 				logError('playTrackHelper', '警告：本地代理端口不可用，降级为直连 CDN（可能受限于防盗链与 CORS）')
 			}

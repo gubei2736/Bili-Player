@@ -185,6 +185,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
 			try {
 				const track = item.track
 				let streamUrl: string | null = null
+				let backupUrls: string[] = []
 				let finalCachedPath: string | null = null
 				let specText = '标准 AAC (132K)'
 				let fileExt = 'm4a'
@@ -251,6 +252,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
 
 					if (!finalCachedPath) {
 						streamUrl = streamData.url
+						backupUrls = streamData.backupUrls ?? []
 					} else {
 						specText = `${specText} · 命中本地缓存`
 					}
@@ -291,6 +293,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
 					params: {
 						cached_file_path: finalCachedPath,
 						stream_url: streamUrl,
+						backup_urls: backupUrls,
 						cache_save_path: null,
 						output_path: fullOutputPath,
 						title: track.title,

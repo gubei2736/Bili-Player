@@ -15,6 +15,8 @@ pub struct ExportTrackParams {
     #[serde(default)]
     pub stream_url: Option<String>,
     #[serde(default)]
+    pub backup_urls: Vec<String>,
+    #[serde(default)]
     pub cache_save_path: Option<String>,
     pub output_path: String,
     pub title: String,
@@ -127,11 +129,21 @@ pub async fn export_track_audio(
         fs::copy(cached_path, &temp_audio_path)
             .map_err(|e| format!("复制本地缓存音频文件失败: {}", e))?;
     } else if let Some(ref stream_url) = params.stream_url {
-        let trimmed_url = stream_url.trim();
-        if trimmed_url.is_empty() {
+        let mut candidate_urls: Vec<String> = Vec::new();
+        for raw in std::iter::once(stream_url.as_str()).chain(params.backup_urls.iter().map(|s| s.as_str())) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && crate::stream_proxy::is_allowed_bilibili_cdn_url(trimmed)
+                && !candidate_urls.iter().any(|u| u == trimmed)
+            {
+                candidate_urls.push(trimmed.to_string());
+            }
+        }
+
+        if stream_url.trim().is_empty() && candidate_urls.is_empty() {
             return Err("未找到本地缓存且音频流地址为空".to_string());
         }
-        if !crate::stream_proxy::is_allowed_bilibili_cdn_url(trimmed_url) {
+        if candidate_urls.is_empty() {
             return Err("安全限制：音频流地址不在允许的 B 站 CDN 域名列表中".to_string());
         }
 
@@ -144,16 +156,33 @@ pub async fn export_track_audio(
             .build()
             .map_err(|e| format!("初始化网络请求客户端失败: {}", e))?;
 
-        let resp = client
-            .get(trimmed_url)
-            .header(reqwest::header::REFERER, "https://www.bilibili.com/")
-            .send()
-            .await
-            .map_err(|e| format!("请求远程音频流失败: {}", e))?;
+        let mut selected_resp: Option<reqwest::Response> = None;
+        let mut last_err = String::new();
 
-        if !resp.status().is_success() {
-            return Err(format!("下载音频流服务器返回错误状态码: {}", resp.status()));
+        for target_url in &candidate_urls {
+            match client
+                .get(target_url)
+                .header(reqwest::header::REFERER, "https://www.bilibili.com/")
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    selected_resp = Some(r);
+                    break;
+                }
+                Ok(r) => {
+                    last_err = format!("下载音频流服务器返回错误状态码: {}", r.status());
+                }
+                Err(e) => {
+                    last_err = format!("请求远程音频流失败: {}", e);
+                }
+            }
         }
+
+        let resp = match selected_resp {
+            Some(r) => r,
+            None => return Err(last_err),
+        };
 
         // 流式分块写盘，避免大体积无损流一次性驻留内存
         let mut out_file = tokio::fs::File::create(&temp_audio_path)
@@ -176,7 +205,7 @@ pub async fn export_track_audio(
             .map_err(|e| format!("刷新音频临时文件失败: {}", e))?;
         drop(out_file);
 
-        // 若提供了 cache_save_path 且位于应用缓存目录内，流式复制复用
+        // 若提供了 cache_save_path 且位于应用缓存目录内，流式复制复用并在落盘后触发 LRU 容量控制
         if let Some(ref cache_save_path) = params.cache_save_path {
             if let Ok(cache_base) = app.path().app_cache_dir() {
                 let cache_p = PathBuf::from(cache_save_path);
@@ -187,8 +216,18 @@ pub async fn export_track_audio(
                     fs::canonicalize(&cache_base),
                     cache_p.parent().map(fs::canonicalize).transpose(),
                 ) {
-                    if c_parent.is_some_and(|p| p.starts_with(&c_base)) {
-                        let _ = fs::copy(&temp_audio_path, &cache_p);
+                    if c_parent.is_some_and(|p| p.starts_with(&c_base))
+                        && fs::copy(&temp_audio_path, &cache_p).is_ok()
+                    {
+                        let audio_cache_dir = cache_base.join("audio_cache");
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::stream_proxy::enforce_audio_cache_limit_sync(
+                                &audio_cache_dir,
+                                crate::stream_proxy::MAX_AUDIO_CACHE_BYTES,
+                                false,
+                            );
+                        })
+                        .await;
                     }
                 }
             }

@@ -23,7 +23,8 @@ export interface BilibiliAudioStreamResponse {
 		{
 			order: number // 恒为 1
 			url: string
-			backup_url: string[]
+			backup_url?: string[]
+			backupUrl?: string[]
 		},
 	]
 	dash?: {
@@ -31,7 +32,9 @@ export interface BilibiliAudioStreamResponse {
 			| {
 					id: number
 					baseUrl: string
-					backupUrl: string[]
+					base_url?: string
+					backupUrl?: string[]
+					backup_url?: string[]
 					bandwidth?: number
 					codecs?: string
 			  }[]
@@ -42,7 +45,9 @@ export interface BilibiliAudioStreamResponse {
 				| {
 						id: number
 						baseUrl: string
-						backupUrl: string[]
+						base_url?: string
+						backupUrl?: string[]
+						backup_url?: string[]
 						bandwidth?: number
 						codecs?: string
 				  }[]
@@ -53,7 +58,9 @@ export interface BilibiliAudioStreamResponse {
 			audio: {
 				id: number
 				baseUrl: string
-				backupUrl: string[]
+				base_url?: string
+				backupUrl?: string[]
+				backup_url?: string[]
 				bandwidth?: number
 				codecs?: string
 			} | null

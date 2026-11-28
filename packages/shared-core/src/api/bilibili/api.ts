@@ -42,6 +42,7 @@ import type {
 import { BilibiliQrCodeLoginStatus } from '../../types/bilibili'
 import type { BilibiliTrack } from '../../types/media'
 import { bilibiliApiClient, type BilibiliApiClient } from './client'
+import { extractDashTrackUrls, selectPreferredBilibiliStreamUrls } from './cdn'
 import { BilibiliApiError } from './errors'
 import { bv2av } from './utils'
 import getWbiEncodedParams from './wbi'
@@ -345,8 +346,21 @@ export class BilibiliApi {
 							}),
 						)
 					}
+					const { url, backupUrls } = selectPreferredBilibiliStreamUrls(
+						durl[0].url,
+						[...(durl[0].backup_url ?? []), ...(durl[0].backupUrl ?? [])],
+					)
+					if (!url) {
+						return errAsync(
+							new BilibiliApiError({
+								message: '请求到的 durl 音频流地址为空',
+								type: 'AudioStreamError',
+							}),
+						)
+					}
 					return okAsync({
-						url: durl[0].url,
+						url,
+						backupUrls,
 						quality: 114514,
 						getTime: Date.now() + 60 * 1000,
 						type: 'mp4' as const,
@@ -355,60 +369,57 @@ export class BilibiliApi {
 					})
 				}
 
+				const getTime = Date.now() + 60 * 1000
+				const buildDashAudioResult = (
+					track: {
+						id?: number
+						baseUrl?: string
+						base_url?: string
+						backupUrl?: string[] | null
+						backup_url?: string[] | null
+						bandwidth?: number
+						codecs?: string
+					},
+					fallbackQuality: number,
+				) => {
+					const { url, backupUrls } = extractDashTrackUrls(track)
+					if (!url) {
+						return errAsync(
+							new BilibiliApiError({
+								message: '未能提取到有效的音频流地址',
+								type: 'AudioStreamError',
+							}),
+						)
+					}
+					return okAsync({
+						url,
+						backupUrls,
+						quality: track.id || fallbackQuality,
+						bandwidth: track.bandwidth,
+						codecs: track.codecs,
+						getTime,
+						type: 'dash' as const,
+						volume,
+						rawDashInfo,
+					})
+				}
+
 				// 1. 如果用户优先选择杜比全景声，先尝试杜比，再降级 Hi-Res
 				if (preferDolbyFirst) {
 					if (enableDolby && dash?.dolby?.audio && dash.dolby.audio.length > 0) {
-						const dolbyAudio = dash.dolby.audio[0]
-						return okAsync({
-							url: dolbyAudio.baseUrl || dolbyAudio.backupUrl?.[0] || '',
-							quality: dolbyAudio.id || 30250,
-							bandwidth: dolbyAudio.bandwidth,
-							codecs: dolbyAudio.codecs,
-							getTime: Date.now() + 60 * 1000,
-							type: 'dash' as const,
-							volume,
-						rawDashInfo,
-						})
+						return buildDashAudioResult(dash.dolby.audio[0]!, 30250)
 					}
 					if (enableHiRes && dash?.flac?.audio) {
-						return okAsync({
-							url: dash.flac.audio.baseUrl || dash.flac.audio.backupUrl?.[0] || '',
-							quality: dash.flac.audio.id || 30251,
-							bandwidth: dash.flac.audio.bandwidth,
-							codecs: dash.flac.audio.codecs,
-							getTime: Date.now() + 60 * 1000,
-							type: 'dash' as const,
-							volume,
-						rawDashInfo,
-						})
+						return buildDashAudioResult(dash.flac.audio, 30251)
 					}
 				} else {
 					// 默认高保真音质金字塔：Hi-Res 无损 (FLAC) > 杜比全景声 (EC-3) > 常规最高档 AAC
 					if (enableHiRes && dash?.flac?.audio) {
-						return okAsync({
-							url: dash.flac.audio.baseUrl || dash.flac.audio.backupUrl?.[0] || '',
-							quality: dash.flac.audio.id || 30251,
-							bandwidth: dash.flac.audio.bandwidth,
-							codecs: dash.flac.audio.codecs,
-							getTime: Date.now() + 60 * 1000,
-							type: 'dash' as const,
-							volume,
-						rawDashInfo,
-						})
+						return buildDashAudioResult(dash.flac.audio, 30251)
 					}
 
 					if (enableDolby && dash?.dolby?.audio && dash.dolby.audio.length > 0) {
-						const dolbyAudio = dash.dolby.audio[0]
-						return okAsync({
-							url: dolbyAudio.baseUrl || dolbyAudio.backupUrl?.[0] || '',
-							quality: dolbyAudio.id || 30250,
-							bandwidth: dolbyAudio.bandwidth,
-							codecs: dolbyAudio.codecs,
-							getTime: Date.now() + 60 * 1000,
-							type: 'dash' as const,
-							volume,
-						rawDashInfo,
-						})
+						return buildDashAudioResult(dash.dolby.audio[0]!, 30250)
 					}
 				}
 
@@ -422,7 +433,6 @@ export class BilibiliApi {
 					)
 				}
 
-				const getTime = Date.now() + 60 * 1000
 				// 优先筛选匹配目标清晰度的音频流，并在同档位中严格按 bandwidth 降序优先选取最高码率流
 				const candidateAudios = dash.audio.filter((audio) => audio.id === audioQuality)
 				const targetAudio =
@@ -435,16 +445,7 @@ export class BilibiliApi {
 						  )[0]
 
 				if (targetAudio) {
-					return okAsync({
-						url: targetAudio.baseUrl,
-						quality: targetAudio.id,
-						bandwidth: targetAudio.bandwidth,
-						codecs: targetAudio.codecs,
-						getTime,
-						type: 'dash' as const,
-						volume,
-						rawDashInfo,
-					})
+					return buildDashAudioResult(targetAudio, targetAudio.id)
 				}
 
 				return errAsync(
