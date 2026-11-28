@@ -18,15 +18,14 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 11
+          cache: pnpm
 
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
@@ -57,6 +56,9 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare Empty Frontend Dist for Tauri Context
+        run: mkdir -p apps/desktop/dist && touch apps/desktop/dist/index.html
 
       - name: Run Rust Unit Tests
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
