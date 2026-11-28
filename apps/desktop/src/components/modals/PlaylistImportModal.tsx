@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useRef } from 'react'
 import {
 	X,
 	Download,
@@ -37,6 +37,7 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 	const [tracks, setTracks] = useState<GenericTrack[]>([])
 	const [matchResults, setMatchResults] = useState<MatchResult[]>([])
 	const [error, setError] = useState<string | null>(null)
+	const abortControllerRef = useRef<AbortController | null>(null)
 
 	if (!isOpen) return null
 
@@ -46,7 +47,6 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 		const str = raw.trim()
 		if (!str) return null
 
-		// 1. QQ 音乐识别
 		if (str.includes('qq.com')) {
 			const m =
 				str.match(/playlist\/(\d+)/) ||
@@ -57,7 +57,6 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 			if (m && m[1]) return { id: m[1], source: 'qq' }
 		}
 
-		// 2. 网易云音乐识别
 		if (str.includes('163.com') || str.includes('163cn.tv')) {
 			const m =
 				str.match(/playlist\/(\d+)/) ||
@@ -66,7 +65,6 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 			if (m && m[1]) return { id: m[1], source: 'netease' }
 		}
 
-		// 3. 通用参数匹配 (包含在整段分享文字中)
 		const generalIdMatch =
 			str.match(/[?&]id=(\d+)/) || str.match(/[?&]dissid=(\d+)/)
 		if (generalIdMatch && generalIdMatch[1]) {
@@ -76,7 +74,6 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 			}
 		}
 
-		// 4. 纯数字歌单 ID
 		const pureDigits = str.match(/\b\d{5,12}\b/)
 		if (pureDigits) {
 			return { id: pureDigits[0], source: 'netease' }
@@ -85,10 +82,22 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 		return null
 	}
 
+	const cancelActiveTask = () => {
+		if (abortControllerRef.current) {
+			abortControllerRef.current.abort()
+			abortControllerRef.current = null
+		}
+	}
+
 	const handleStartImport = async () => {
 		if (!inputVal.trim()) return
+		cancelActiveTask()
+		const controller = new AbortController()
+		abortControllerRef.current = controller
+
 		setError(null)
 		setStep('fetching')
+		setMatchResults([])
 		setProgressText('正在解析歌单元数据与歌曲列表...')
 
 		const parsed = parseInput(inputVal)
@@ -100,8 +109,9 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 			return
 		}
 		const { id, source } = parsed
-		const fetchRes = await externalPlaylistService.fetchExternalPlaylist(id, source)
+		const fetchRes = await externalPlaylistService.fetchExternalPlaylist(id, source, controller.signal)
 
+		if (controller.signal.aborted) return
 		if (fetchRes.isErr()) {
 			setError(`获取歌单失败: ${fetchRes.error.message}`)
 			setStep('input')
@@ -112,16 +122,29 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 		setPlaylist(data.playlist)
 		setTracks(data.tracks)
 		setStep('matching')
-		setProgressText(`已获取 ${data.tracks.length} 首歌曲，正在匹配 B 站音频源...`)
+		setProgressText(`已获取 ${data.tracks.length} 首歌曲，正在全量匹配 B 站音频源...`)
 
+		const partialResults: MatchResult[] = []
 		const matchRes = await externalPlaylistService.matchExternalPlaylist(
-			data.tracks.slice(0, 30), // Match first 30 tracks for speed
+			data.tracks,
 			(current: number, total: number, result: MatchResult) => {
+				partialResults.push(result)
 				setProgressText(
 					`正在匹配 (${current}/${total}): ${result.track.title}`,
 				)
 			},
+			{ signal: controller.signal },
 		)
+
+		if (controller.signal.aborted) {
+			if (partialResults.length > 0) {
+				setMatchResults(partialResults)
+				setStep('done')
+			} else {
+				setStep('input')
+			}
+			return
+		}
 
 		if (matchRes.isErr()) {
 			setError(`智能匹配出错: ${matchRes.error.message}`)
@@ -131,12 +154,19 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 
 		setMatchResults(matchRes.value)
 		setStep('done')
-		if (onImportSuccess) {
-			onImportSuccess()
-		}
+	}
+
+	const handleStopMatching = () => {
+		cancelActiveTask()
+	}
+
+	const handleCloseModal = () => {
+		cancelActiveTask()
+		onClose()
 	}
 
 	const handleReset = () => {
+		cancelActiveTask()
 		setStep('input')
 		setInputVal('')
 		setError(null)
@@ -198,42 +228,38 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 				<div className="flex items-center justify-between pb-3 border-b border-white/5">
 					<div className="flex items-center gap-2">
 						<div className="w-6 h-6 rounded-lg bg-primary/20 flex items-center justify-center text-primary">
-							<Sparkles className="w-3.5 h-3.5" />
+							<Download className="w-3.5 h-3.5" />
 						</div>
 						<h3 className="text-sm font-bold text-foreground">
-							外部歌单智能导入向导
+							导入外部歌单 (网易云 / QQ音乐)
 						</h3>
 					</div>
 					<button
-						onClick={onClose}
-						className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-white/5"
+						onClick={handleCloseModal}
+						className="p-1 rounded-lg hover:bg-white/10 text-muted-foreground hover:text-foreground transition-colors"
 					>
 						<X className="w-4 h-4" />
 					</button>
 				</div>
 
-				{/* Body Content */}
 				{step === 'input' && (
 					<div className="space-y-4">
-						<p className="text-xs text-muted-foreground leading-relaxed">
-							支持粘贴网易云音乐、QQ音乐的歌单分享链接或 ID，系统将全自动解析歌曲，并通过高精度声学模型智能关联匹配 B 站高清无损音频源。
-						</p>
-
 						<div className="space-y-1.5">
-							<label className="text-[11px] font-semibold text-foreground/80">
-								歌单分享链接 / ID
+							<label className="text-xs font-medium text-foreground/80 flex items-center gap-1.5">
+								<Sparkles className="w-3.5 h-3.5 text-amber-400" />
+								<span>输入歌单链接或 ID（自动识别来源）</span>
 							</label>
-							<input
-								type="text"
+							<textarea
+								rows={3}
+								placeholder="粘贴网易云音乐或 QQ 音乐分享链接（如 https://music.163.com/playlist?id=123456 或 y.qq.com/...）或纯数字 ID..."
 								value={inputVal}
 								onChange={(e) => setInputVal(e.target.value)}
-								placeholder="例如: https://music.163.com/playlist?id=123456"
-								className="w-full h-9 px-3 text-xs rounded-xl bg-white/5 border border-white/10 focus:border-primary/50 text-foreground placeholder:text-muted-foreground outline-none"
+								className="w-full rounded-xl bg-white/5 border border-white/10 focus:border-primary/50 p-3 text-xs text-foreground placeholder:text-muted-foreground/50 focus:outline-none transition-colors"
 							/>
 						</div>
 
 						{error && (
-							<div className="flex items-center gap-2 p-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-400">
+							<div className="flex items-center gap-2 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-400">
 								<AlertCircle className="w-4 h-4 flex-shrink-0" />
 								<span>{error}</span>
 							</div>
@@ -241,7 +267,7 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 
 						<div className="flex justify-end gap-2 pt-2">
 							<button
-								onClick={onClose}
+								onClick={handleCloseModal}
 								className="px-4 py-2 rounded-xl text-xs font-medium text-muted-foreground hover:bg-white/5 transition-colors"
 							>
 								取消
@@ -249,9 +275,10 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 							<button
 								onClick={handleStartImport}
 								disabled={!inputVal.trim()}
-								className="px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-white hover:bg-primary/90 disabled:opacity-50 transition-colors shadow-md"
+								className="px-5 py-2 rounded-xl text-xs font-semibold bg-primary text-white hover:bg-primary/90 shadow-md shadow-primary/20 flex items-center gap-1.5 transition-all disabled:opacity-50"
 							>
-								开始解析与匹配
+								<Music className="w-3.5 h-3.5" />
+								<span>开始智能匹配导入</span>
 							</button>
 						</div>
 					</div>
@@ -264,8 +291,16 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 							{progressText}
 						</p>
 						<p className="text-[11px] text-muted-foreground">
-							正在进行标题分词清洗、持续时间高斯核匹配与声学打分...
+							正在进行标题分词清洗、歌手匹配、时长高斯核评分与音乐分区择优...
 						</p>
+						{step === 'matching' && tracks.length > 0 && (
+							<button
+								onClick={handleStopMatching}
+								className="mt-2 px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-foreground transition-colors"
+							>
+								停止匹配并保留当前结果
+							</button>
+						)}
 					</div>
 				)}
 
@@ -276,7 +311,7 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
 							<div>
 								<p className="font-semibold">歌单匹配解析完成！</p>
 								<p className="text-[11px] text-emerald-300/80">
-									{playlist?.title}: 共 {matchResults.length} 首歌曲，成功匹配 {matchedCount} 首 B 站音频源
+									{playlist?.title}: 共处理 {matchResults.length} 首歌曲，成功匹配 {matchedCount} 首 B 站音频源
 								</p>
 							</div>
 						</div>

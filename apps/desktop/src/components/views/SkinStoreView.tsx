@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { useSkinStore, type BilibiliGarbSuitDetailResponse } from '@bbplayer/shared-core'
 import { saveWallpaperToDb, clearWallpaperFromDb } from '../../utils/wallpaperStorage'
+import { hexToRgbTriple } from '../../utils/formatters'
 
 interface PresetSkin {
 	id: number
@@ -63,22 +64,6 @@ export const FONT_COLOR_PRESETS = [
 	{ color: '#C084FC', name: '淡紫' },
 	{ color: '#E2E8F0', name: '冷灰白' },
 ]
-
-function hexToRgbTriple(hex: string): string {
-	let c = hex.replace('#', '')
-	if (c.length === 3) {
-		c = c
-			.split('')
-			.map((x) => x + x)
-			.join('')
-	}
-	const num = parseInt(c, 16)
-	if (Number.isNaN(num)) return '0 174 236'
-	const r = (num >> 16) & 255
-	const g = (num >> 8) & 255
-	const b = num & 255
-	return `${r} ${g} ${b}`
-}
 
 export function hexToHslTriple(hex: string): string {
 	let c = hex.replace('#', '')

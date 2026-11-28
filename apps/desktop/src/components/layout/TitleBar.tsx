@@ -13,6 +13,7 @@ import {
 	ChevronDown,
 } from 'lucide-react'
 import { BiliPlayerLogo } from '../common/BiliPlayerLogo'
+import { useTauriEvent } from '../../hooks/useTauriEvent'
 
 export type SearchMode = 'video' | 'up'
 
@@ -83,19 +84,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 		}
 	}
 
-	useEffect(() => {
-		let unlisten: (() => void) | undefined
-		import('@tauri-apps/api/event').then(({ listen }) => {
-			listen('request-window-close', () => {
-				handleClose()
-			}).then((un) => {
-				unlisten = un
-			})
-		})
-		return () => {
-			unlisten?.()
-		}
-	}, [])
+	useTauriEvent<void>('request-window-close', () => {
+		handleClose()
+	})
 
 	const handleTogglePin = async () => {
 		try {

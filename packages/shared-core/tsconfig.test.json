@@ -1,0 +1,18 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"module": "CommonJS",
+		"moduleResolution": "node",
+		"baseUrl": ".",
+		"paths": {
+			"cookie": ["./node_modules/cookie/dist/index.d.ts"]
+		},
+		"outDir": "./.test-dist",
+		"declaration": false,
+		"declarationMap": false,
+		"composite": false,
+		"noEmit": false
+	},
+	"include": ["src/**/*"],
+	"exclude": []
+}

@@ -1,9 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShortcutPayload {
+    pub action: String,
+    pub seq: u64,
+}
+
+static SHORTCUT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_shortcut_seq() -> u64 {
+    SHORTCUT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShortcutConfig {
@@ -259,24 +271,15 @@ pub fn handle_shortcut_event(app: &AppHandle, shortcut: &Shortcut, state: Shortc
         _ => {}
     }
 
-    // 4. 音频控制动作（play_pause / prev_track / next_track）三路并发唤醒主窗口执行：
-    // 路径 A: 全局广播
-    let _ = app.emit("global-shortcut-event", &action_id);
-
+    // 4. 音频控制动作通过单一结构化事件推送至主窗口，携带递增 seq 由前端幂等去重
+    let payload = ShortcutPayload {
+        action: action_id,
+        seq: next_shortcut_seq(),
+    };
     if let Some(main_win) = app.get_webview_window("main") {
-        // 路径 B: 定向发送给 main 窗口
-        let _ = main_win.emit("global-shortcut-event", &action_id);
-
-        // 路径 C: 直接通过 WebView2 底层 eval 注入调用，无视后台 IPC 队列节流
-        if let Ok(json_id) = serde_json::to_string(&action_id) {
-            let script = format!(
-                "if (typeof window.__triggerGlobalShortcut === 'function') {{ window.__triggerGlobalShortcut({}); }}",
-                json_id
-            );
-            if let Err(e) = main_win.eval(&script) {
-                eprintln!("[BBPlayer Shortcuts] main_win.eval error: {:?}", e);
-            }
-        }
+        let _ = main_win.emit("global-shortcut-event", &payload);
+    } else {
+        let _ = app.emit("global-shortcut-event", &payload);
     }
 }
 

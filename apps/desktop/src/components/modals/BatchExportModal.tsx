@@ -210,43 +210,49 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
 						throw new Error('未获取到音频流分P标识 (CID)')
 					}
 
-					// 2. 检查本地是否有对应缓存
-					try {
-						finalCachedPath = await invoke<string | null>('get_cached_track_path', { bvid, cid })
-					} catch {}
+					// 2. 先拉取当前账号最高规格音频流，获取真实 quality 与后缀再校验同档位磁盘缓存
+					const streamRes = await bilibiliApi.getAudioStream({
+						bvid,
+						cid,
+						audioQuality: 30280,
+						enableDolby: true,
+						enableHiRes: true,
+					})
 
-					// 3. 拉取当前账号最高规格音频流
-					if (!finalCachedPath) {
-						const streamRes = await bilibiliApi.getAudioStream({
+					if (streamRes.isErr()) {
+						throw new Error(`获取音频流失败: ${streamRes.error.message}`)
+					}
+
+					const streamData = streamRes.value
+					const q = streamData.quality
+					const isFlac = q === 30251 || streamData.codecs?.toLowerCase().includes('flac')
+					const isDolby = q === 30250 || streamData.codecs?.toLowerCase().includes('ec-3')
+
+					if (isFlac) {
+						specText = 'Hi-Res 无损 (FLAC)'
+						fileExt = 'flac'
+					} else if (isDolby) {
+						specText = '杜比全景声'
+						fileExt = 'm4a'
+					} else if (q === 30280) {
+						specText = '320K AAC'
+						fileExt = 'm4a'
+					}
+
+					try {
+						finalCachedPath = await invoke<string | null>('get_cached_track_path', {
 							bvid,
 							cid,
-							audioQuality: 30280,
-							enableDolby: true,
-							enableHiRes: true,
+							quality: q,
 						})
+					} catch {
+						finalCachedPath = null
+					}
 
-						if (streamRes.isErr()) {
-							throw new Error(`获取音频流失败: ${streamRes.error.message}`)
-						}
-
-						const streamData = streamRes.value
+					if (!finalCachedPath) {
 						streamUrl = streamData.url
-						const q = streamData.quality
-						const isFlac = q === 30251 || streamData.codecs?.toLowerCase().includes('flac')
-						const isDolby = q === 30250 || streamData.codecs?.toLowerCase().includes('ec-3')
-
-						if (isFlac) {
-							specText = 'Hi-Res 无损 (FLAC)'
-							fileExt = 'flac'
-						} else if (isDolby) {
-							specText = '杜比全景声'
-							fileExt = 'm4a'
-						} else if (q === 30280) {
-							specText = '192K AAC'
-							fileExt = 'm4a'
-						}
 					} else {
-						specText = '命中本地缓存'
+						specText = `${specText} · 命中本地缓存`
 					}
 				}
 
@@ -281,7 +287,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
 				} catch {}
 
 				// 调用后端导出
-				await invoke('export_cached_track_to_m4a', {
+				await invoke('export_track_audio', {
 					params: {
 						cached_file_path: finalCachedPath,
 						stream_url: streamUrl,
@@ -356,7 +362,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
 								<span>批量下载音频</span>
 								<span className="text-[10px] font-normal px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/25 flex items-center gap-1">
 									<Sparkles className="w-3 h-3 text-amber-400" />
-									<span>支持大会员最高规格 (Hi-Res / 杜比 / 192K)</span>
+									<span>支持大会员最高规格 (Hi-Res / 杜比 / 320K)</span>
 								</span>
 							</h3>
 							<p className="text-[11px] text-muted-foreground mt-0.5 truncate max-w-sm">

@@ -16,7 +16,8 @@ import {
 	Disc3,
 } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
-import { emit, listen } from '@tauri-apps/api/event'
+import { emit } from '@tauri-apps/api/event'
+import { useTauriEvent } from '../../hooks/useTauriEvent'
 
 export interface MiniQueueItem {
 	uniqueKey: string
@@ -78,18 +79,14 @@ export const MiniPlayerApp: React.FC = () => {
 		}
 		document.addEventListener('visibilitychange', handleVisibility)
 
-		const unlistenPromise = listen<boolean>(
-			'mini-player-visibility-change',
-			(event) => {
-				setIsMiniVisible(Boolean(event.payload) && !document.hidden)
-			},
-		)
-
 		return () => {
 			document.removeEventListener('visibilitychange', handleVisibility)
-			unlistenPromise.then((unlisten) => unlisten())
 		}
 	}, [])
+
+	useTauriEvent<boolean>('mini-player-visibility-change', (visible) => {
+		setIsMiniVisible(Boolean(visible) && !document.hidden)
+	})
 
 	// 本地 60FPS 平滑插值锚点
 	const syncAnchorRef = useRef({
@@ -98,46 +95,40 @@ export const MiniPlayerApp: React.FC = () => {
 		isPlaying: state.isPlaying,
 	})
 
-	useEffect(() => {
-		const unlistenSyncPromise = listen<Partial<MiniPlayerState>>(
-			'mini-player-state-sync',
-			(event) => {
-				setState((prev) => {
-					const next = { ...prev, ...event.payload }
-					if (event.payload.currentTime !== undefined) {
-						syncAnchorRef.current.baseTime = event.payload.currentTime
-						syncAnchorRef.current.perfNow = performance.now()
-						if (!isDragging) {
-							const cur = event.payload.currentTime
-							if (progressBarFillRef.current && state.duration > 0) {
-								const pct = Math.max(0, Math.min(100, (cur / state.duration) * 100))
-								progressBarFillRef.current.style.width = `${pct}%`
-							}
-							if (progressThumbRef.current && state.duration > 0) {
-								const pct = Math.max(0, Math.min(100, (cur / state.duration) * 100))
-								progressThumbRef.current.style.left = `${pct}%`
-							}
-							if (timeTextSpanRef.current) {
-								timeTextSpanRef.current.textContent = formatTime(cur)
-							}
-						}
+	useTauriEvent<Partial<MiniPlayerState>>('mini-player-state-sync', (payload) => {
+		setState((prev) => {
+			const next = { ...prev, ...payload }
+			if (payload.currentTime !== undefined) {
+				syncAnchorRef.current.baseTime = payload.currentTime
+				syncAnchorRef.current.perfNow = performance.now()
+				if (!isDragging) {
+					const cur = payload.currentTime
+					const activeDuration = payload.duration ?? prev.duration
+					if (progressBarFillRef.current && activeDuration > 0) {
+						const pct = Math.max(0, Math.min(100, (cur / activeDuration) * 100))
+						progressBarFillRef.current.style.width = `${pct}%`
 					}
-					if (event.payload.isPlaying !== undefined) {
-						syncAnchorRef.current.isPlaying = event.payload.isPlaying
+					if (progressThumbRef.current && activeDuration > 0) {
+						const pct = Math.max(0, Math.min(100, (cur / activeDuration) * 100))
+						progressThumbRef.current.style.left = `${pct}%`
 					}
-					return next
-				})
-			},
-		)
+					if (timeTextSpanRef.current) {
+						timeTextSpanRef.current.textContent = formatTime(cur)
+					}
+				}
+			}
+			if (payload.isPlaying !== undefined) {
+				syncAnchorRef.current.isPlaying = payload.isPlaying
+			}
+			return next
+		})
+	})
 
+	useEffect(() => {
 		// Ask main window for current state on mount
 		invoke('player_request_sync').catch(() => {})
 		emit('mini-player-request-sync').catch(() => {})
-
-		return () => {
-			unlistenSyncPromise.then((unlisten) => unlisten())
-		}
-	}, [isDragging])
+	}, [])
 
 	// 60FPS 本地平滑推进循环：纯 DOM 操作，彻底解耦 setDisplayTime React State，解除每秒 60 次全量 Re-render
 	useEffect(() => {
@@ -198,17 +189,14 @@ export const MiniPlayerApp: React.FC = () => {
 
 	const handlePlayPause = () => {
 		invoke('trigger_player_action', { action: 'play_pause' }).catch(() => {})
-		emit('global-shortcut-event', 'play_pause').catch(() => {})
 	}
 
 	const handlePrev = () => {
 		invoke('trigger_player_action', { action: 'prev_track' }).catch(() => {})
-		emit('global-shortcut-event', 'prev_track').catch(() => {})
 	}
 
 	const handleNext = () => {
 		invoke('trigger_player_action', { action: 'next_track' }).catch(() => {})
-		emit('global-shortcut-event', 'next_track').catch(() => {})
 	}
 
 	const handleToggleMute = () => {
@@ -279,7 +267,6 @@ export const MiniPlayerApp: React.FC = () => {
 		if (isDragging) {
 			setDragProgress(p)
 			const targetSec = p * state.duration
-			setDisplayTime(targetSec)
 			if (timeTextSpanRef.current) {
 				timeTextSpanRef.current.textContent = formatTime(targetSec)
 			}

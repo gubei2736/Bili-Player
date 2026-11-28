@@ -17,27 +17,15 @@ type SleepTimerListener = (state: SleepTimerState) => void
  * 功能规范：
  * 1. 支持指定时长倒计时（预设 15/30/45/60/90 分钟及自定义分钟数）；
  * 2. 支持“播完当前歌曲后停止播放”；
- * 3. 倒计时结束前 10 秒平滑渐隐音量，防止突兀暂停惊醒入眠；
- * 4. 暂停后安全还原基准音量，确保下次播放音量正常。
+ * 3. 倒计时结束前 10 秒通过独立淡出因子平滑降低音量，绝不污染用户持久化音量；
+ * 4. 暂停后安全还原渐隐增益因子，确保下次播放音量正常。
  */
 class SleepTimerService {
 	private mode: SleepTimerMode = 'off'
 	private totalSeconds = 0
 	private remainingSeconds = 0
-	private timerId: any = null
+	private timerId: ReturnType<typeof setInterval> | null = null
 	private listeners: Set<SleepTimerListener> = new Set()
-	private originalVolume: number | null = null
-	private playbackUnsubscribe: (() => void) | null = null
-
-	constructor() {
-		if (typeof window !== 'undefined') {
-			desktopAudioEngine.subscribe((e) => {
-				if (this.mode === 'end_of_track' && e.type === 'ended') {
-					this.triggerStop()
-				}
-			})
-		}
-	}
 
 	public getState(): SleepTimerState {
 		return {
@@ -52,6 +40,17 @@ class SleepTimerService {
 		this.listeners.add(listener)
 		listener(this.getState())
 		return () => this.listeners.delete(listener)
+	}
+
+	/**
+	 * 由播放主控在曲目自然播完 (ended) 时调用，若命中“播完当前歌曲后停止”则消耗状态并暂停播放
+	 */
+	public consumeEndOfTrackStop(): boolean {
+		if (this.mode === 'end_of_track') {
+			this.triggerStop()
+			return true
+		}
+		return false
 	}
 
 	private notify(): void {
@@ -78,13 +77,10 @@ class SleepTimerService {
 		this.timerId = setInterval(() => {
 			this.remainingSeconds--
 
-			// 倒计时最后 10 秒平滑淡出音量
+			// 倒计时最后 10 秒平滑淡出（仅调节临时淡出因子）
 			if (this.remainingSeconds <= 10 && this.remainingSeconds > 0) {
-				if (this.originalVolume === null) {
-					this.originalVolume = desktopAudioEngine.getVolume()
-				}
 				const factor = this.remainingSeconds / 10
-				desktopAudioEngine.setVolume(this.originalVolume * factor)
+				desktopAudioEngine.setSleepFadeFactor(factor)
 			} else if (this.remainingSeconds <= 0) {
 				this.triggerStop()
 			}
@@ -113,10 +109,7 @@ class SleepTimerService {
 			clearInterval(this.timerId)
 			this.timerId = null
 		}
-		if (this.originalVolume !== null) {
-			desktopAudioEngine.setVolume(this.originalVolume)
-			this.originalVolume = null
-		}
+		desktopAudioEngine.setSleepFadeFactor(1.0)
 		this.mode = 'off'
 		this.totalSeconds = 0
 		this.remainingSeconds = 0
@@ -124,14 +117,10 @@ class SleepTimerService {
 	}
 
 	/**
-	 * 触发停止动作并还原现场
+	 * 触发停止动作并还原渐隐增益
 	 */
 	private triggerStop(): void {
 		desktopAudioEngine.pause()
-		if (this.originalVolume !== null) {
-			desktopAudioEngine.setVolume(this.originalVolume)
-			this.originalVolume = null
-		}
 		this.cancel()
 	}
 }

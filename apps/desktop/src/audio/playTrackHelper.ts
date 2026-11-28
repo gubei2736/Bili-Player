@@ -17,33 +17,39 @@ interface CachedStreamInfo {
 const streamCache = new Map<string, CachedStreamInfo>()
 export const pageListCache = new Map<string, any[]>()
 
-let cachedProxyPort: number | null = null
+let cachedProxyInfo: { port: number; token: string } | null = null
 
-async function getProxyPort(): Promise<number> {
-	if (cachedProxyPort && cachedProxyPort > 0) return cachedProxyPort
-	try {
-		const p = await invoke<number>('get_stream_proxy_port')
-		if (p && p > 0) {
-			cachedProxyPort = p
-			return p
-		}
-	} catch {}
-	return 0
+async function getProxyInfo(): Promise<{ port: number; token: string } | null> {
+	if (cachedProxyInfo && cachedProxyInfo.port > 0 && cachedProxyInfo.token) {
+		return cachedProxyInfo
+	}
+	for (let attempt = 0; attempt < 5; attempt++) {
+		try {
+			const info = await invoke<{ port: number; token: string }>('get_stream_proxy_info')
+			if (info && info.port > 0 && info.token) {
+				cachedProxyInfo = info
+				return info
+			}
+		} catch {}
+		await new Promise((r) => setTimeout(r, 80))
+	}
+	return null
 }
 
 /**
  * 后台静默预加载音频流缓存（支持清晰度偏好智能匹配），使切歌时实现 0ms 秒播
  */
 export function prefetchPartStream(bvid: string, cid: number, nextTrack?: Track): void {
-	const cacheKey = `${bvid}_${cid}`
+	const qualityPref = getAudioQualityPreference()
+	const cacheKey = `${bvid}_${cid}_${qualityPref}`
 	if (streamCache.has(cacheKey)) {
 		const cached = streamCache.get(cacheKey)!
 		if (cached.expireAt > Date.now() && nextTrack) {
-			getProxyPort().then((port) => {
-				if (port > 0) {
-					const proxyUrl = `http://127.0.0.1:${port}/proxy?url=${encodeURIComponent(
+			getProxyInfo().then((proxy) => {
+				if (proxy) {
+					const proxyUrl = `http://127.0.0.1:${proxy.port}/proxy?url=${encodeURIComponent(
 						cached.streamData.url,
-					)}&bvid=${bvid}&cid=${cid}`
+					)}&bvid=${bvid}&cid=${cid}&quality=${cached.streamData.quality || 0}&token=${encodeURIComponent(proxy.token)}`
 					let loudnessDeltaDb = 0
 					if (
 						cached.streamData.volume &&
@@ -66,7 +72,6 @@ export function prefetchPartStream(bvid: string, cid: number, nextTrack?: Track)
 		return
 	}
 
-	const qualityPref = getAudioQualityPreference()
 	let audioQuality = 30280
 	let enableHiRes = false
 	let enableDolby = false
@@ -88,15 +93,16 @@ export function prefetchPartStream(bvid: string, cid: number, nextTrack?: Track)
 		audioQuality = 30232
 	}
 
-	bilibiliApi
-		.getAudioStream({
+	Promise.resolve(
+		bilibiliApi.getAudioStream({
 			bvid,
 			cid,
 			audioQuality,
 			enableDolby,
 			enableHiRes,
 			preferDolbyFirst,
-		})
+		}),
+	)
 		.then(async (res) => {
 			if (res.isOk()) {
 				streamCache.set(cacheKey, {
@@ -105,11 +111,11 @@ export function prefetchPartStream(bvid: string, cid: number, nextTrack?: Track)
 				})
 				logMultipart('playTrackHelper', '分 P / 下一首音频流预热成功', { bvid, cid })
 				if (nextTrack) {
-					const port = await getProxyPort()
-					if (port > 0) {
-						const proxyUrl = `http://127.0.0.1:${port}/proxy?url=${encodeURIComponent(
+					const proxy = await getProxyInfo()
+					if (proxy) {
+						const proxyUrl = `http://127.0.0.1:${proxy.port}/proxy?url=${encodeURIComponent(
 							res.value.url,
-						)}&bvid=${bvid}&cid=${cid}`
+						)}&bvid=${bvid}&cid=${cid}&quality=${res.value.quality || 0}&token=${encodeURIComponent(proxy.token)}`
 						let loudnessDeltaDb = 0
 						if (res.value.volume && typeof res.value.volume.measured_i === 'number') {
 							const target =
@@ -373,7 +379,7 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 					throw new Error('无法获取该视频的分 P CID 信息')
 				}
 			} else {
-				const pages = biliTrack.bilibiliMetadata.pages
+				const pages = biliTrack.bilibiliMetadata.pages ?? []
 				const isMulti = pages.length > 1 || Boolean(biliTrack.bilibiliMetadata.isMultiPage)
 				// 优先通过 cid 精确命中分 P，其次通过 explicitPageIndex
 				const matchedByCid = cid !== null && cid !== undefined ? pages.find((p) => String(p.cid) === String(cid)) : undefined
@@ -448,7 +454,7 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 				preferDolbyFirst = false
 			}
 
-			const cacheKey = `${bvid}_${cid}`
+			const cacheKey = `${bvid}_${cid}_${qualityPref}`
 			let streamData: any = null
 			const cached = streamCache.get(cacheKey)
 
@@ -529,31 +535,17 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 
 			biliTrack.bilibiliMetadata.bilibiliStreamUrl = streamData
 
-			// 3. Query local stream proxy port from Tauri backend (使用模块全局静态缓存，带异步就绪重试)
-			if (cachedProxyPort === null || cachedProxyPort <= 0) {
-				for (let attempt = 0; attempt < 5; attempt++) {
-					try {
-						const p = await invoke<number>('get_stream_proxy_port')
-						if (p && p > 0) {
-							cachedProxyPort = p
-							break
-						}
-					} catch (portErr) {
-						logDebug('playTrackHelper', `查询本地代理端口尝试 ${attempt + 1}/5 异常`, portErr)
-					}
-					await new Promise((r) => setTimeout(r, 80))
-				}
-			}
-
-			logDebug('playTrackHelper', `本地流媒体代理端口确认: ${cachedProxyPort}`)
+			// 3. Query local stream proxy port & session token from Tauri backend
+			const proxy = await getProxyInfo()
+			logDebug('playTrackHelper', `本地流媒体代理端口确认: ${proxy?.port ?? 0}`)
 
 			if (requestId !== latestPlayRequestId) return
 
 			let proxyUrl = streamData.url
-			if (cachedProxyPort && cachedProxyPort > 0) {
-				proxyUrl = `http://127.0.0.1:${cachedProxyPort}/proxy?url=${encodeURIComponent(
+			if (proxy) {
+				proxyUrl = `http://127.0.0.1:${proxy.port}/proxy?url=${encodeURIComponent(
 					streamData.url,
-				)}&bvid=${bvid}&cid=${cid}`
+				)}&bvid=${bvid}&cid=${cid}&quality=${streamData.quality || 0}&token=${encodeURIComponent(proxy.token)}`
 			} else {
 				logError('playTrackHelper', '警告：本地代理端口不可用，降级为直连 CDN（可能受限于防盗链与 CORS）')
 			}
@@ -612,24 +604,12 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 				throw new Error('本地歌曲文件路径为空')
 			}
 
-			if (cachedProxyPort === null || cachedProxyPort <= 0) {
-				for (let attempt = 0; attempt < 5; attempt++) {
-					try {
-						const p = await invoke<number>('get_stream_proxy_port')
-						if (p && p > 0) {
-							cachedProxyPort = p
-							break
-						}
-					} catch (portErr) {
-						logDebug('playTrackHelper', `查询本地代理端口尝试 ${attempt + 1}/5 异常`, portErr)
-					}
-					await new Promise((r) => setTimeout(r, 80))
-				}
-			}
+			await invoke('authorize_local_music_paths', { paths: [localPath] }).catch(() => {})
+			const proxy = await getProxyInfo()
 
 			let streamUrl = ''
-			if (cachedProxyPort && cachedProxyPort > 0) {
-				streamUrl = `http://127.0.0.1:${cachedProxyPort}/local_file?path=${encodeURIComponent(localPath)}`
+			if (proxy) {
+				streamUrl = `http://127.0.0.1:${proxy.port}/local_file?path=${encodeURIComponent(localPath)}&token=${encodeURIComponent(proxy.token)}`
 			} else {
 				// 兜底使用 file:/// 路径
 				streamUrl = localPath.startsWith('file://') ? localPath : `file:///${localPath.replace(/\\/g, '/')}`

@@ -36,9 +36,10 @@ import {
 	type LocalPlaylist,
 	type PlaylistFolder,
 } from '@bbplayer/shared-core'
-import { invoke } from '@tauri-apps/api/core'
 import { playTrackWithProxy } from '../../audio/playTrackHelper'
 import { openExternalUrl } from '../../utils/openUrl'
+import { formatDuration } from '../../utils/formatters'
+import { pickAndScanLocalTracks } from '../../utils/localMusicScanner'
 import { EditPlaylistModal } from '../modals/EditPlaylistModal'
 import { ReplaceTrackModal } from '../modals/ReplaceTrackModal'
 
@@ -47,12 +48,6 @@ export interface LibraryViewProps {
 	onOpenCreate: () => void
 	onExportTrack?: (track: Track) => void
 	onBatchExport?: (title: string, tracks: Track[]) => void
-}
-
-function formatDuration(seconds: number): string {
-	const mins = Math.floor(seconds / 60)
-	const secs = Math.floor(seconds % 60)
-	return `${mins}:${secs.toString().padStart(2, '0')}`
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
@@ -152,55 +147,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 		if (!currentPlaylist) return
 		try {
 			setIsScanning(true)
-			setScanTip('正在选择本地音乐文件夹...')
-			const dirPath = await invoke<string | null>('pick_local_music_dir')
-			if (!dirPath) {
+			const scanRes = await pickAndScanLocalTracks((tip) => setScanTip(tip))
+			if (!scanRes) {
 				setIsScanning(false)
 				setScanTip(null)
 				return
 			}
-			setScanTip(`正在递归扫描目录：${dirPath}...`)
-			const files = await invoke<
-				Array<{
-					path: string
-					filename: string
-					title: string
-					artist: string
-					size: number
-					extension: string
-				}>
-			>('scan_local_music_dir', { dirPath })
-
-			if (!files || files.length === 0) {
-				setScanTip('所选文件夹未检索到音频文件（支持 mp3, flac, wav, m4a, ogg, aac）')
+			if (scanRes.status === 'empty') {
+				setScanTip('所选文件夹未检索到音频文件（支持 mp3, flac, wav, m4a, ogg, aac, opus）')
 				setTimeout(() => setScanTip(null), 4000)
 				setIsScanning(false)
 				return
 			}
 
-			const newTracks: Track[] = files.map((f, i) => ({
-				id: Date.now() + i,
-				uniqueKey: `local_${encodeURIComponent(f.path)}`,
-				title: f.title,
-				artist: {
-					id: 0,
-					name: f.artist,
-					source: 'local',
-					createdAt: new Date(),
-					updatedAt: new Date(),
-				},
-				coverUrl: null,
-				source: 'local',
-				duration: 0,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-				localMetadata: {
-					localPath: f.path,
-					fileSize: f.size,
-				},
-			} as any))
-
-			const added = addLocalTracks(currentPlaylist.id, newTracks)
+			const added = addLocalTracks(currentPlaylist.id, scanRes.tracks)
 			setScanTip(`扫描成功！新导入 ${added} 首本地歌曲（自动去重过滤）`)
 			setTimeout(() => setScanTip(null), 4000)
 		} catch (err: any) {
@@ -599,6 +559,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 										return (
 											<div
 												key={track.uniqueKey || idx}
+												style={{ contentVisibility: 'auto', containIntrinsicSize: '0 60px' }}
 												draggable={!trackSearchKeyword.trim() && !activeFolderId}
 												onDragStart={(e) => {
 													if (trackSearchKeyword.trim() || activeFolderId) return
@@ -655,6 +616,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 															<img
 																src={track.coverUrl}
 																alt=""
+																loading="lazy"
+																decoding="async"
 																referrerPolicy="no-referrer"
 																className="w-full h-full object-cover"
 															/>

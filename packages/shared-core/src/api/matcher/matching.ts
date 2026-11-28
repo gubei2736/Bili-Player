@@ -1,3 +1,10 @@
+import { decode } from 'he'
+import type { BilibiliSearchVideo } from '../../types/bilibili'
+import type { GenericTrack } from '../../types/playlist'
+
+export const BLACKLIST_ZONES = new Set([26, 29, 31, 201, 238])
+export const PRIORITY_ZONES = new Set([193, 130, 267])
+
 export function gaussian(x: number, sigma: number): number {
 	return Math.exp(-(x * x) / (2 * sigma * sigma))
 }
@@ -40,4 +47,82 @@ export function parseDurationString(durationStr: string): number {
 		return parts[0] * 60 + parts[1]
 	}
 	return 0
+}
+
+export function selectBestMatchVideo(
+	results: BilibiliSearchVideo[],
+	targetSong: GenericTrack,
+): BilibiliSearchVideo | null {
+	const targetDurationSec = targetSong.duration / 1000
+	const cleanTargetTitle = cleanString(targetSong.title)
+	const cleanTargetArtists = targetSong.artists
+		.map((a) => cleanString(a))
+		.filter(Boolean)
+
+	const candidates: Array<{ video: BilibiliSearchVideo; score: number }> = []
+
+	for (const video of results) {
+		if (BLACKLIST_ZONES.has(video.typeid)) {
+			continue
+		}
+
+		const videoDurationSec = parseDurationString(video.duration)
+		const durationDiff =
+			targetDurationSec > 0
+				? Math.abs(videoDurationSec - targetDurationSec)
+				: 0
+
+		if (targetDurationSec > 0 && durationDiff > 60) {
+			continue
+		}
+
+		const rawTitle = decode(video.title.replace(/<[^>]+>/g, ''))
+		const cleanVideoTitle = cleanString(rawTitle)
+		const cleanAuthor = cleanString(video.author || '')
+
+		let titleScore = lcsScore(cleanTargetTitle, cleanVideoTitle)
+		if (
+			cleanTargetTitle.length > 0 &&
+			cleanVideoTitle.includes(cleanTargetTitle)
+		) {
+			titleScore = Math.max(titleScore, 0.92)
+		}
+
+		let artistScore = 0
+		if (cleanTargetArtists.length === 0) {
+			artistScore = 0.5
+		} else {
+			for (const artist of cleanTargetArtists) {
+				if (
+					cleanVideoTitle.includes(artist) ||
+					cleanAuthor.includes(artist)
+				) {
+					artistScore = 1
+					break
+				}
+				artistScore = Math.max(
+					artistScore,
+					lcsScore(artist, cleanVideoTitle),
+					lcsScore(artist, cleanAuthor),
+				)
+			}
+		}
+
+		const durationScore =
+			targetDurationSec > 0 ? gaussian(durationDiff, 15) : 0.7
+		const zoneBonus = PRIORITY_ZONES.has(video.typeid) ? 0.08 : 0
+
+		const totalScore =
+			titleScore * 0.52 +
+			artistScore * 0.25 +
+			durationScore * 0.23 +
+			zoneBonus
+
+		if (totalScore >= 0.35 && titleScore >= 0.25) {
+			candidates.push({ video, score: totalScore })
+		}
+	}
+
+	candidates.sort((a, b) => b.score - a.score)
+	return candidates[0]?.video ?? null
 }

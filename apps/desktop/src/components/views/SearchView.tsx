@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import {
 	Search,
 	Play,
@@ -29,6 +29,7 @@ import {
 } from '@bbplayer/shared-core'
 import { playTrackWithProxy } from '../../audio/playTrackHelper'
 import { useQueueStore } from '@bbplayer/shared-core'
+import { stripHtmlTags, formatCoverUrl } from '../../utils/formatters'
 import { AddToPlaylistModal } from '../modals/AddToPlaylistModal'
 import { VideoPartsModal } from '../modals/VideoPartsModal'
 
@@ -48,19 +49,6 @@ function parseDurationSeconds(durationStr: string): number {
 		return (parts[0] || 0) * 3600 + (parts[1] || 0) * 60 + (parts[2] || 0)
 	}
 	return parseInt(durationStr, 10) || 180
-}
-
-function stripHtmlTags(str: string): string {
-	if (!str) return ''
-	return str.replace(/<[^>]*>?/gm, '')
-}
-
-function formatCoverUrl(cover: string): string {
-	if (!cover) return ''
-	if (cover.startsWith('//')) {
-		return 'https:' + cover
-	}
-	return cover
 }
 
 function formatFans(num: number): string {
@@ -128,6 +116,10 @@ export const SearchView: React.FC<SearchViewProps> = ({
 	} | null>(null)
 
 	const { setQueue } = useQueueStore()
+	const searchReqIdRef = useRef(0)
+	const upVideosReqIdRef = useRef(0)
+	const upCollectionsReqIdRef = useRef(0)
+	const collectionDetailReqIdRef = useRef(0)
 
 	// Sync mode prop with internal state
 	useEffect(() => {
@@ -147,10 +139,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
 	// 1. Execute Video Search
 	const executeVideoSearch = async (kw: string) => {
 		if (!kw.trim()) return
+		const reqId = ++searchReqIdRef.current
 		setLoadingVideos(true)
 		setVideoError(null)
 
 		const res = await bilibiliApi.searchVideos({ keyword: kw.trim(), page: 1 })
+		if (reqId !== searchReqIdRef.current) return
 		setLoadingVideos(false)
 
 		if (res.isOk()) {
@@ -163,10 +157,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
 	// 2. Execute UP Search
 	const executeUpSearch = async (kw: string) => {
 		if (!kw.trim()) return
+		const reqId = ++searchReqIdRef.current
 		setLoadingUps(true)
 		setUpError(null)
 
 		const res = await bilibiliApi.searchUsers({ keyword: kw.trim(), page: 1 })
+		if (reqId !== searchReqIdRef.current) return
 		setLoadingUps(false)
 
 		if (res.isOk()) {
@@ -234,10 +230,12 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
 	// 3. Fetch UP's Uploaded Videos (All Songs)
 	const fetchUpVideos = async (mid: number, page: number) => {
+		const reqId = ++upVideosReqIdRef.current
 		setLoadingUpVideos(true)
 		setUpVideosError(null)
 
 		const res = await bilibiliApi.getUserUploadedVideos({ mid, pn: page })
+		if (reqId !== upVideosReqIdRef.current) return
 		setLoadingUpVideos(false)
 
 		if (res.isOk()) {
@@ -275,21 +273,30 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
 	// 4. Fetch UP's Seasons & Series
 	const fetchUpCollections = async (mid: number) => {
+		const reqId = ++upCollectionsReqIdRef.current
 		setLoadingCollections(true)
 		setCollectionsError(null)
 
-		let res = await bilibiliApi.getUserAllSeasonsSeriesList({ mid })
-		if (!res.isOk()) {
-			// 回退单页拉取，严格维持 pageSize <= 20
-			res = await bilibiliApi.getUserSeasonsSeriesList({ mid, pageNumber: 1, pageSize: 20 })
-		}
-		setLoadingCollections(false)
+		const res = await bilibiliApi.getUserAllSeasonsSeriesList({ mid })
+		if (reqId !== upCollectionsReqIdRef.current) return
 
 		if (res.isOk()) {
+			setLoadingCollections(false)
 			setSeasons(res.value?.seasons_list || [])
 			setSeries(res.value?.series_list || [])
+			return
+		}
+
+		// 回退单页拉取，严格维持 pageSize <= 20
+		const fallbackRes = await bilibiliApi.getUserSeasonsSeriesList({ mid, pageNumber: 1, pageSize: 20 })
+		if (reqId !== upCollectionsReqIdRef.current) return
+		setLoadingCollections(false)
+
+		if (fallbackRes.isOk()) {
+			setSeasons(fallbackRes.value?.seasons_list || [])
+			setSeries(fallbackRes.value?.series_list || [])
 		} else {
-			setCollectionsError(res.error.message || '获取 UP 主合集列表失败')
+			setCollectionsError(fallbackRes.error.message || '获取 UP 主合集列表失败')
 		}
 	}
 
@@ -331,12 +338,14 @@ export const SearchView: React.FC<SearchViewProps> = ({
 		type: 'season' | 'series',
 		total: number,
 	) => {
+		const reqId = ++collectionDetailReqIdRef.current
 		setActiveCollectionDetail({ id, title, cover, type, total })
 		setLoadingCollectionTracks(true)
 		setCollectionTracks([])
 
 		if (type === 'season') {
 			const res = await bilibiliApi.getCollectionAllContents({ collectionId: id })
+			if (reqId !== collectionDetailReqIdRef.current) return
 			setLoadingCollectionTracks(false)
 			if (res.isOk()) {
 				const medias = res.value.medias || []
@@ -366,12 +375,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
 				setCollectionTracks(tracks)
 			}
 		} else {
-			const res = await bilibiliApi.getSeriesArchivesPage({
+			const res = await bilibiliApi.getSeriesAllArchives({
 				seriesId: id,
 				mid: selectedUp?.mid || 0,
-				pageNumber: 1,
-				pageSize: 100,
 			})
+			if (reqId !== collectionDetailReqIdRef.current) return
 			setLoadingCollectionTracks(false)
 			if (res.isOk()) {
 				const archives = res.value.archives || []

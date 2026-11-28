@@ -48,7 +48,7 @@ export const TrayMenuApp: React.FC = () => {
 	const handleShortcut = async (action: string) => {
 		await closeMenu()
 		try {
-			await emit('global-shortcut-event', action)
+			await invoke('trigger_player_action', { action })
 		} catch {}
 	}
 

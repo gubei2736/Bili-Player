@@ -18,6 +18,13 @@ import { useSkinStore, type Track, type BilibiliTrack } from '@bbplayer/shared-c
 import { getQualityBadgeInfo } from '../../audio/audioSettings'
 import { LyricsSettingsModal } from '../modals/LyricsSettingsModal'
 
+function formatTime(secs: number): string {
+	if (Number.isNaN(secs) || secs < 0) return '0:00'
+	const m = Math.floor(secs / 60)
+	const s = Math.floor(secs % 60)
+	return `${m}:${s < 10 ? '0' : ''}${s}`
+}
+
 export interface ImmersiveLyricsViewProps {
 	isOpen: boolean
 	onClose: () => void
@@ -52,21 +59,30 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 	const primaryColor = themeColors?.color || '#00AEEC'
 
 	const [isSettingsOpen, setIsSettingsOpen] = useState(false)
-	const [currentTime, setCurrentTime] = useState(() => desktopAudioEngine.getCurrentTime())
+	const [activeIndex, setActiveIndex] = useState(0)
+	const activeIndexRef = useRef(0)
+	const currentTimeRef = useRef(desktopAudioEngine.getCurrentTime())
 	const [duration, setDuration] = useState(() => desktopAudioEngine.getDuration() || track?.duration || 0)
+	const durationRef = useRef(duration)
+	durationRef.current = duration
 	const [lyricOffsetSec, setLyricOffsetSec] = useState(0)
+	const lyricOffsetRef = useRef(0)
+	lyricOffsetRef.current = lyricOffsetSec
 	const [autoMatchEnabled, setAutoMatchEnabled] = useState(() => getAutoMatchLyricsEnabled())
 	const [fontSizes, setFontSizes] = useState<LyricFontSizes>(() => getLyricFontSizes())
 	const [lyricColors, setLyricColors] = useState<LyricColors>(() => getLyricColors())
+	const lyricColorsRef = useRef(lyricColors)
+	lyricColorsRef.current = lyricColors
 	const lyricsContainerRef = useRef<HTMLDivElement | null>(null)
 	const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map())
+	const activeSpanRefs = useRef<Map<number, { el: HTMLSpanElement; startTime: number; endTime: number; duration: number }>>(new Map())
 	const haloCanvasRef = useRef<HTMLCanvasElement | null>(null)
 	const [isWindowFullscreen, setIsWindowFullscreen] = useState(false)
 	const immersiveVideoRef = useRef<HTMLVideoElement | null>(null)
 
 	// Volume states & refs
 	const [volume, setVolume] = useState(() => desktopAudioEngine.getVolume())
-	const [isMuted, setIsMuted] = useState(false)
+	const [isMuted, setIsMuted] = useState(() => desktopAudioEngine.isMuted())
 	const [prevVolume, setPrevVolume] = useState(() => desktopAudioEngine.getVolume() || 0.5)
 	const [isDraggingVolume, setIsDraggingVolume] = useState(false)
 	const volumeBarRef = useRef<HTMLDivElement | null>(null)
@@ -241,15 +257,69 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 		}
 	}, [splContent])
 
-	// Subscribe to audio engine timeupdate, 60fps RAF loop & Escape key to close
+	const computeActiveLineIndex = (timeSec: number): number => {
+		if (!lyricsData || !lyricsData.lines || lyricsData.lines.length === 0) return 0
+		const timeMs = Math.max(0, (timeSec + lyricOffsetRef.current) * 1000)
+		const lines = lyricsData.lines
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i]!
+			if (timeMs >= line.startTime && timeMs < line.endTime) {
+				return i
+			}
+		}
+		for (let i = lines.length - 1; i >= 0; i--) {
+			if (timeMs >= lines[i]!.startTime) {
+				return i
+			}
+		}
+		return 0
+	}
+
+	const syncDomAtTime = (timeSec: number) => {
+		currentTimeRef.current = timeSec
+		const curDur = durationRef.current
+		const pct = curDur > 0 ? Math.max(0, Math.min(100, (timeSec / curDur) * 100)) : 0
+		if (!isDraggingProgressRef.current) {
+			if (timeTextSpanRef.current) timeTextSpanRef.current.textContent = formatTime(timeSec)
+			if (progressBarFillRef.current) progressBarFillRef.current.style.width = `${pct}%`
+			if (progressThumbRef.current) progressThumbRef.current.style.left = `${pct}%`
+		}
+
+		const nextIdx = computeActiveLineIndex(timeSec)
+		if (nextIdx !== activeIndexRef.current) {
+			activeIndexRef.current = nextIdx
+			setActiveIndex(nextIdx)
+		}
+
+		// 直接在 DOM 节点更新当前活跃行的逐字染色，避免每秒 60 次整树重渲染
+		const timeMs = Math.max(0, (timeSec + lyricOffsetRef.current) * 1000)
+		const mainColor = lyricColorsRef.current.main
+		activeSpanRefs.current.forEach((entry) => {
+			let fillPct = 0
+			if (timeMs >= entry.endTime) {
+				fillPct = 100
+			} else if (timeMs > entry.startTime) {
+				fillPct = Math.min(
+					100,
+					((timeMs - entry.startTime) / (entry.duration || 1)) * 100,
+				)
+			}
+			entry.el.style.background = `linear-gradient(to right, ${mainColor} ${fillPct}%, rgba(255, 255, 255, 0.5) ${fillPct}%)`
+		})
+	}
+
+	// Subscribe to audio engine timeupdate, 60fps DOM RAF loop & Escape key to close
 	useEffect(() => {
 		if (!isOpen) return
-		setCurrentTime(desktopAudioEngine.getCurrentTime())
+		syncDomAtTime(desktopAudioEngine.getCurrentTime())
 		const unsubscribe = desktopAudioEngine.subscribe((event) => {
 			if (event.type === 'timeupdate') {
 				if (!isDraggingProgressRef.current && performance.now() > seekLockUntilRef.current) {
-					setCurrentTime(event.currentTime)
+					syncDomAtTime(event.currentTime)
 				}
+			} else if (event.type === 'volumechange') {
+				setVolume(desktopAudioEngine.getVolume())
+				setIsMuted(desktopAudioEngine.isMuted())
 			}
 		})
 
@@ -260,7 +330,7 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 				lastUpdate = now
 				if (!isDraggingProgressRef.current && performance.now() > seekLockUntilRef.current) {
 					if (desktopAudioEngine.isPlaying()) {
-						setCurrentTime(desktopAudioEngine.getCurrentTime())
+						syncDomAtTime(desktopAudioEngine.getCurrentTime())
 					}
 				}
 			}
@@ -280,14 +350,18 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 			if (animId) cancelAnimationFrame(animId)
 			window.removeEventListener('keydown', handleKeyDown)
 		}
-	}, [isOpen, onClose])
+	}, [isOpen, onClose, lyricsData, lyricOffsetSec])
 
 	// 监听歌曲总时长变化
 	useEffect(() => {
-		setDuration(desktopAudioEngine.getDuration() || track?.duration || 0)
+		const d = desktopAudioEngine.getDuration() || track?.duration || 0
+		durationRef.current = d
+		setDuration(d)
 		const unsubscribe = desktopAudioEngine.subscribe((event) => {
 			if (event.type === 'durationchange' || event.type === 'loadedmetadata') {
-				setDuration(desktopAudioEngine.getDuration() || track?.duration || 0)
+				const nextDur = desktopAudioEngine.getDuration() || track?.duration || 0
+				durationRef.current = nextDur
+				setDuration(nextDur)
 			}
 		})
 		return () => {
@@ -329,24 +403,10 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 		}
 	}, [isOpen, customBgUrl, customBgType])
 
-	const formatTime = (secs: number) => {
-		if (isNaN(secs) || secs < 0) return '0:00'
-		const m = Math.floor(secs / 60)
-		const s = Math.floor(secs % 60)
-		return `${m}:${s < 10 ? '0' : ''}${s}`
-	}
-
 	const toggleMute = () => {
-		if (isMuted) {
-			const target = prevVolume > 0 ? prevVolume : 0.5
-			setVolume(target)
-			setIsMuted(false)
-			desktopAudioEngine.setVolume(target)
-		} else {
-			setPrevVolume(volume)
-			setIsMuted(true)
-			desktopAudioEngine.setVolume(0)
-		}
+		const nextMuted = !desktopAudioEngine.isMuted()
+		setIsMuted(nextMuted)
+		desktopAudioEngine.setMuted(nextMuted)
 	}
 
 	const calcVolumeFromPointer = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -411,7 +471,7 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 		const p = calculateProgressFromPointer(e)
 		setDragProgress(p)
 		const targetSec = p * duration
-		setCurrentTime(targetSec)
+		currentTimeRef.current = targetSec
 		if (timeTextSpanRef.current) {
 			timeTextSpanRef.current.textContent = formatTime(targetSec)
 		}
@@ -430,7 +490,7 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 			setDragProgress(p)
 			seekLockUntilRef.current = performance.now() + 400
 			const targetSec = p * duration
-			setCurrentTime(targetSec)
+			currentTimeRef.current = targetSec
 			if (timeTextSpanRef.current) {
 				timeTextSpanRef.current.textContent = formatTime(targetSec)
 			}
@@ -448,17 +508,8 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 			const p = calculateProgressFromPointer(e)
 			const targetSec = p * duration
 			seekLockUntilRef.current = performance.now() + 400
-			setCurrentTime(targetSec)
 			setIsDraggingProgress(false)
-			if (timeTextSpanRef.current) {
-				timeTextSpanRef.current.textContent = formatTime(targetSec)
-			}
-			if (progressBarFillRef.current) {
-				progressBarFillRef.current.style.width = `${p * 100}%`
-			}
-			if (progressThumbRef.current) {
-				progressThumbRef.current.style.left = `${p * 100}%`
-			}
+			syncDomAtTime(targetSec)
 			if (duration > 0) {
 				desktopAudioEngine.seek(targetSec)
 				desktopAudioEngine.play().catch(() => {})
@@ -469,28 +520,8 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 		} catch {}
 	}
 
-	const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0
+	const progress = duration > 0 ? Math.min(1, currentTimeRef.current / duration) : 0
 	const effectiveProgress = isDraggingProgress ? dragProgress : progress
-
-	const currentTimeMs = Math.max(0, (currentTime + lyricOffsetSec) * 1000)
-
-	// Find active line index
-	const activeIndex = useMemo(() => {
-		if (!lyricsData || !lyricsData.lines || lyricsData.lines.length === 0) return 0
-		const lines = lyricsData.lines
-		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i]!
-			if (currentTimeMs >= line.startTime && currentTimeMs < line.endTime) {
-				return i
-			}
-		}
-		for (let i = lines.length - 1; i >= 0; i--) {
-			if (currentTimeMs >= lines[i]!.startTime) {
-				return i
-			}
-		}
-		return 0
-	}, [lyricsData, currentTimeMs])
 
 	// Auto scroll to active line with smooth fluid easing & golden ratio viewport alignment
 	useEffect(() => {
@@ -794,13 +825,17 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 											>
 												{line.isDynamic && line.spans && line.spans.length > 0 ? (
 													line.spans.map((span, sIdx) => {
+														const currentMs = Math.max(
+															0,
+															(currentTimeRef.current + lyricOffsetSec) * 1000,
+														)
 														let fillPct = 0
-														if (currentTimeMs >= span.endTime) {
+														if (idx < activeIndex || currentMs >= span.endTime) {
 															fillPct = 100
-														} else if (currentTimeMs > span.startTime) {
+														} else if (isActive && currentMs > span.startTime) {
 															fillPct = Math.min(
 																100,
-																((currentTimeMs - span.startTime) /
+																((currentMs - span.startTime) /
 																	(span.duration || 1)) *
 																	100,
 															)
@@ -809,7 +844,19 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 														return (
 															<span
 																key={sIdx}
-																className="inline-block transition-all duration-75"
+																ref={(el) => {
+																	if (isActive && el) {
+																		activeSpanRefs.current.set(sIdx, {
+																			el,
+																			startTime: span.startTime,
+																			endTime: span.endTime,
+																			duration: span.duration || Math.max(1, span.endTime - span.startTime),
+																		})
+																	} else if (isActive) {
+																		activeSpanRefs.current.delete(sIdx)
+																	}
+																}}
+																className="inline-block"
 																style={{
 																	background: `linear-gradient(to right, ${lyricColors.main} ${fillPct}%, rgba(255, 255, 255, 0.5) ${fillPct}%)`,
 																	WebkitBackgroundClip: 'text',
@@ -935,7 +982,7 @@ export const ImmersiveLyricsView: React.FC<ImmersiveLyricsViewProps> = ({
 								ref={timeTextSpanRef}
 								className="text-[11px] font-mono font-bold text-white/80 min-w-[36px] text-right select-none"
 							>
-								{formatTime(isDraggingProgress ? dragProgress * duration : currentTime)}
+								{formatTime(isDraggingProgress ? dragProgress * duration : currentTimeRef.current)}
 							</span>
 
 							{/* Progress Track */}

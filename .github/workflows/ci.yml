@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build & Verify Desktop
+  verify-frontend:
+    name: Typecheck, Lint, Test & Build Frontend
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -29,7 +29,34 @@ jobs:
           version: 11
 
       - name: Install Dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck Workspaces
+        run: pnpm typecheck
+
+      - name: Run Linter
+        run: pnpm lint
+
+      - name: Run Unit Tests
+        run: pnpm test
 
       - name: Build Desktop Frontend
         run: pnpm --filter desktop build
+
+  verify-rust-backend:
+    name: Test Rust Backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust Unit Tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

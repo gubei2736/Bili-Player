@@ -14,7 +14,8 @@
 		"./types": "./src/types/index.ts"
 	},
 	"scripts": {
-		"typecheck": "tsc --noEmit"
+		"typecheck": "tsc --noEmit",
+		"test": "tsc -p tsconfig.test.json && node --test .test-dist/__tests__/matching.test.js .test-dist/__tests__/useQueueStore.test.js .test-dist/__tests__/wbi.test.js"
 	},
 	"dependencies": {
 		"@bbplayer/splash": "workspace:*",

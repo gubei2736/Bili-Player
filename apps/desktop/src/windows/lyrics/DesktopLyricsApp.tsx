@@ -9,7 +9,8 @@ import {
 } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { emit, listen } from '@tauri-apps/api/event'
+import { emit } from '@tauri-apps/api/event'
+import { useTauriEvent } from '../../hooks/useTauriEvent'
 import { parseSpl, type SplLyricData, type LyricLine } from '@bbplayer/splash'
 import {
 	getLyricFontSizes,
@@ -93,49 +94,46 @@ export const DesktopLyricsApp: React.FC = () => {
 		}
 	}, [showLockToast])
 
+	useTauriEvent<LyricsSyncEvent>('lyrics-sync', (payload) => {
+		if (payload.type === 'TRACK_CHANGE') {
+			setTitle(payload.title)
+			setArtist(payload.artist)
+			if (payload.splContent !== undefined) {
+				setSplContent(payload.splContent || null)
+			} else {
+				setSplContent(null)
+			}
+		} else if (payload.type === 'STATE_SYNC') {
+			syncAnchorRef.current = {
+				baseTimeMs: payload.currentTimeMs,
+				perfNow: performance.now(),
+				isPlaying: payload.isPlaying,
+			}
+			setIsPlaying(payload.isPlaying)
+			setDisplayTimeMs(payload.currentTimeMs)
+		} else if (payload.type === 'STYLE_UPDATE') {
+			if (payload.fontSize !== undefined) setFontSize(payload.fontSize)
+			if (payload.primaryColor) setPrimaryColor(payload.primaryColor)
+			if (payload.transColor) setTransColor(payload.transColor)
+			if (payload.romaColor) setRomaColor(payload.romaColor)
+			if (payload.lockMouse !== undefined) setIsLocked(payload.lockMouse)
+		}
+	})
+
+	useTauriEvent<boolean>('lyrics-lock-change', (payload) => {
+		const locked = Boolean(payload)
+		setIsLocked(locked)
+		if (locked) {
+			setShowLockToast(true)
+		}
+	})
+
+	useTauriEvent<boolean>('lyrics-visibility-change', (payload) => {
+		setIsLyricsVisible(Boolean(payload))
+	})
+
 	// IPC Event Listener from Main Window & Global Shortcuts
 	useEffect(() => {
-		const unlistenSyncPromise = listen<LyricsSyncEvent>(
-			'lyrics-sync',
-			(event) => {
-				const payload = event.payload
-				if (payload.type === 'TRACK_CHANGE') {
-					setTitle(payload.title)
-					setArtist(payload.artist)
-					if (payload.splContent !== undefined) {
-						setSplContent(payload.splContent || null)
-					} else {
-						setSplContent(null)
-					}
-				} else if (payload.type === 'STATE_SYNC') {
-					syncAnchorRef.current = {
-						baseTimeMs: payload.currentTimeMs,
-						perfNow: performance.now(),
-						isPlaying: payload.isPlaying,
-					}
-					setIsPlaying(payload.isPlaying)
-					setDisplayTimeMs(payload.currentTimeMs)
-				} else if (payload.type === 'STYLE_UPDATE') {
-					if (payload.fontSize !== undefined) setFontSize(payload.fontSize)
-					if (payload.primaryColor) setPrimaryColor(payload.primaryColor)
-					if (payload.transColor) setTransColor(payload.transColor)
-					if (payload.romaColor) setRomaColor(payload.romaColor)
-					if (payload.lockMouse !== undefined) setIsLocked(payload.lockMouse)
-				}
-			},
-		)
-
-		const unlistenLockPromise = listen<boolean>(
-			'lyrics-lock-change',
-			(event) => {
-				const locked = Boolean(event.payload)
-				setIsLocked(locked)
-				if (locked) {
-					setShowLockToast(true)
-				}
-			},
-		)
-
 		const handleLocalColorChange = (e: any) => {
 			if (e.detail?.color) {
 				setPrimaryColor(e.detail.color)
@@ -151,13 +149,6 @@ export const DesktopLyricsApp: React.FC = () => {
 		window.addEventListener('bbplayer:desktop-lyrics-color-change', handleLocalColorChange)
 		window.addEventListener('bbplayer:lyric-colors-change', handleAllColorsChange)
 
-		const unlistenVisPromise = listen<boolean>(
-			'lyrics-visibility-change',
-			(event) => {
-				setIsLyricsVisible(Boolean(event.payload))
-			},
-		)
-
 		// 窗口挂载时，主动拉取 Rust 端真实的穿透锁定状态，并通知主窗口补发当前歌词状态
 		invoke<boolean>('is_lyrics_locked')
 			.then((locked) => {
@@ -168,9 +159,6 @@ export const DesktopLyricsApp: React.FC = () => {
 		emit('lyrics-request-initial-sync').catch(() => {})
 
 		return () => {
-			unlistenSyncPromise.then((unlisten) => unlisten())
-			unlistenLockPromise.then((unlisten) => unlisten())
-			unlistenVisPromise.then((unlisten) => unlisten())
 			window.removeEventListener('bbplayer:desktop-lyrics-color-change', handleLocalColorChange)
 			window.removeEventListener('bbplayer:lyric-colors-change', handleAllColorsChange)
 		}
@@ -240,7 +228,7 @@ export const DesktopLyricsApp: React.FC = () => {
 	const triggerMainAction = (
 		action: 'play_pause' | 'prev_track' | 'next_track',
 	) => {
-		emit('global-shortcut-event', action).catch(() => {})
+		invoke('trigger_player_action', { action }).catch(() => {})
 	}
 
 	const handleClose = async () => {

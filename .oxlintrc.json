@@ -1,0 +1,57 @@
+{
+	"$schema": "./node_modules/oxlint/configuration_schema.json",
+	"plugins": ["react", "typescript", "unicorn", "oxc", "import", "promise"],
+	"categories": {
+		"correctness": "error"
+	},
+	"env": {
+		"builtin": true,
+		"es2022": true,
+		"browser": true,
+		"node": true
+	},
+	"ignorePatterns": [
+		"dist/**",
+		"**/dist/**",
+		"**/build/**",
+		"**/.test-dist/**",
+		"**/node_modules/**",
+		"**/target/**",
+		"**/*.config.*",
+		"**/*.js"
+	],
+	"rules": {
+		"react/react-in-jsx-scope": "off",
+		"react/no-unstable-nested-components": "off",
+		"react/set-state-in-effect": "off",
+		"react/refs": "off",
+		"react/immutability": "off",
+		"react/purity": "off",
+		"react-hooks/exhaustive-deps": "warn",
+		"no-unused-vars": [
+			"warn",
+			{
+				"args": "all",
+				"argsIgnorePattern": "^_",
+				"caughtErrors": "all",
+				"caughtErrorsIgnorePattern": "^_",
+				"destructuredArrayIgnorePattern": "^_",
+				"varsIgnorePattern": "^_",
+				"ignoreRestSiblings": true
+			}
+		],
+		"no-undef": "error",
+		"typescript/no-explicit-any": "off",
+		"typescript/no-unsafe-type-assertion": "off",
+		"unicorn/no-useless-fallback-in-spread": "off",
+		"unicorn/no-new-array": "off"
+	},
+	"overrides": [
+		{
+			"files": ["**/*.test.ts", "**/*.test.tsx", "**/__tests__/**"],
+			"env": {
+				"jest": true
+			}
+		}
+	]
+}

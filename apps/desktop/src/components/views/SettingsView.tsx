@@ -9,6 +9,7 @@ import {
 	Sparkles,
 	ExternalLink,
 	Power,
+	Globe,
 } from 'lucide-react'
 import { AudioQualitySettingsCard } from './AudioQualitySettingsCard'
 import { LyricsSettingsCard } from './LyricsSettingsCard'
@@ -34,6 +35,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 	onSetCloseAction,
 }) => {
 	const [autoStart, setAutoStart] = React.useState<boolean>(false)
+	const [proxyMode, setProxyMode] = React.useState<'system' | 'custom' | 'none'>(() => {
+		try {
+			const saved = localStorage.getItem('bbplayer_network_proxy')
+			if (saved) {
+				const parsed = JSON.parse(saved)
+				if (parsed.mode === 'system' || parsed.mode === 'custom' || parsed.mode === 'none') {
+					return parsed.mode
+				}
+			}
+		} catch {}
+		return 'system'
+	})
+	const [customProxyUrl, setCustomProxyUrl] = React.useState<string>(() => {
+		try {
+			const saved = localStorage.getItem('bbplayer_network_proxy')
+			if (saved) {
+				return JSON.parse(saved).customUrl || 'http://127.0.0.1:7879'
+			}
+		} catch {}
+		return 'http://127.0.0.1:7879'
+	})
+	const [proxyError, setProxyError] = React.useState<string | null>(null)
+	const [proxySavedTip, setProxySavedTip] = React.useState(false)
+
+	const applyProxyConfig = async (mode: 'system' | 'custom' | 'none', customUrl: string) => {
+		setProxyError(null)
+		try {
+			await invoke('set_network_proxy_config', {
+				mode,
+				customUrl: mode === 'custom' ? customUrl.trim() : null,
+			})
+			localStorage.setItem(
+				'bbplayer_network_proxy',
+				JSON.stringify({ mode, customUrl: customUrl.trim() }),
+			)
+			setProxyMode(mode)
+			setProxySavedTip(true)
+			setTimeout(() => setProxySavedTip(false), 2000)
+		} catch (err: any) {
+			setProxyError(err?.message || String(err))
+		}
+	}
 
 	React.useEffect(() => {
 		invoke<boolean>('is_autostart_enabled')
@@ -249,6 +292,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 								{autoStart ? '已启用开机自启' : '未开启 (默认关闭)'}
 							</span>
 						</div>
+					</div>
+
+					{/* Network Proxy Policy Card */}
+					<div className="rounded-xl bg-white/5 p-4 border border-white/5 text-xs flex flex-col justify-between space-y-3 lg:col-span-2">
+						<div className="flex items-start justify-between gap-4">
+							<div className="space-y-1">
+								<p className="font-semibold text-foreground flex items-center gap-1.5">
+									<Globe className="w-4 h-4 text-[#00AEEC]" />
+									<span>网络代理策略</span>
+									{proxySavedTip && (
+										<span className="text-[10px] text-emerald-400 font-medium">已应用</span>
+									)}
+								</p>
+								<p className="text-[11px] text-muted-foreground">
+									默认跟随系统代理设置；如需使用固定本地代理（如 HTTP 127.0.0.1:7879）可切换为自定义代理
+								</p>
+							</div>
+							<div className="flex items-center gap-1 p-1 rounded-xl bg-white/5 border border-white/5 shrink-0">
+								{(
+									[
+										{ id: 'system', label: '跟随系统' },
+										{ id: 'custom', label: '自定义代理' },
+										{ id: 'none', label: '直连无代理' },
+									] as const
+								).map((opt) => (
+									<button
+										key={opt.id}
+										type="button"
+										onClick={() => applyProxyConfig(opt.id, customProxyUrl)}
+										className={`px-2.5 py-1 text-[11px] rounded-lg transition-all ${
+											proxyMode === opt.id
+												? 'bg-[#00AEEC] text-white font-semibold'
+												: 'text-muted-foreground hover:text-foreground'
+										}`}
+									>
+										{opt.label}
+									</button>
+								))}
+							</div>
+						</div>
+						{proxyMode === 'custom' && (
+							<div className="flex items-center gap-2 pt-2 border-t border-white/5">
+								<input
+									type="text"
+									value={customProxyUrl}
+									onChange={(e) => setCustomProxyUrl(e.target.value)}
+									placeholder="例如 http://127.0.0.1:7879"
+									className="flex-1 bg-black/30 border border-white/10 rounded-xl px-3 py-1.5 text-xs font-mono text-foreground focus:outline-none focus:border-[#00AEEC]"
+								/>
+								<button
+									type="button"
+									onClick={() => applyProxyConfig('custom', customProxyUrl)}
+									className="px-3.5 py-1.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-xl text-xs font-medium"
+								>
+									应用地址
+								</button>
+							</div>
+						)}
+						{proxyError && (
+							<p className="text-[11px] text-rose-400">{proxyError}</p>
+						)}
 					</div>
 
 					{/* About & Version Card */}

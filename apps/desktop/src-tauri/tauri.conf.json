@@ -25,34 +25,6 @@
         "transparent": false
       },
       {
-        "label": "lyrics",
-        "title": "Bili Player - 桌面歌词",
-        "url": "index.html#lyrics",
-        "width": 800,
-        "height": 140,
-        "resizable": false,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "shadow": false,
-        "visible": false
-      },
-      {
-        "label": "mini",
-        "title": "Bili Player - 迷你播放器",
-        "url": "index.html#mini",
-        "width": 390,
-        "height": 94,
-        "resizable": false,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "shadow": false,
-        "visible": false
-      },
-      {
         "label": "tray_menu",
         "title": "Bili Player - 菜单",
         "url": "index.html#tray",
@@ -68,7 +40,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http://*.hdslb.com http://*.bilibili.com; media-src 'self' data: blob: http://127.0.0.1:* https://*.bilivideo.com https://*.bilivideo.cn https://*.hdslb.com; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* https://*.bilibili.com https://*.hdslb.com; font-src 'self' data:;"
     }
   },
   "bundle": {

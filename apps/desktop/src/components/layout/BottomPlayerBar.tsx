@@ -31,7 +31,7 @@ import { PlaybackExtensionsModal } from '../modals/PlaybackExtensionsModal'
 import { sleepTimerService, type SleepTimerState } from '../../services/sleepTimerService'
 import { getEqualizerSettings } from '../../audio/equalizerSettings'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { useTauriEvent } from '../../hooks/useTauriEvent'
 import { openExternalUrl } from '../../utils/openUrl'
 import {
 	useQueueStore,
@@ -103,31 +103,13 @@ export const BottomPlayerBar: React.FC<BottomPlayerBarProps> = ({
 	const [lyricsVisible, setLyricsVisible] = useState(false)
 	const [lyricsLocked, setLyricsLocked] = useState(false)
 
-	useEffect(() => {
-		let unlistenVis: (() => void) | undefined
-		let unlistenLock: (() => void) | undefined
+	useTauriEvent<boolean>('lyrics-visibility-change', (visible) => {
+		setLyricsVisible(Boolean(visible))
+	})
 
-		listen<boolean>('lyrics-visibility-change', (event) => {
-			setLyricsVisible(Boolean(event.payload))
-		})
-			.then((fn) => {
-				unlistenVis = fn
-			})
-			.catch(() => {})
-
-		listen<boolean>('lyrics-lock-change', (event) => {
-			setLyricsLocked(Boolean(event.payload))
-		})
-			.then((fn) => {
-				unlistenLock = fn
-			})
-			.catch(() => {})
-
-		return () => {
-			if (unlistenVis) unlistenVis()
-			if (unlistenLock) unlistenLock()
-		}
-	}, [])
+	useTauriEvent<boolean>('lyrics-lock-change', (locked) => {
+		setLyricsLocked(Boolean(locked))
+	})
 
 	const storeTrack = useCurrentTrack()
 	const [engineTrack, setEngineTrack] = useState<Track | null>(() =>
@@ -254,14 +236,9 @@ export const BottomPlayerBar: React.FC<BottomPlayerBarProps> = ({
 	}, [])
 
 	// Listen for queue drawer open requests from Mini Player
-	useEffect(() => {
-		const unlistenPromise = listen('open-queue-drawer', () => {
-			setQueueOpen(true)
-		})
-		return () => {
-			unlistenPromise.then((unlisten) => unlisten())
-		}
-	}, [])
+	useTauriEvent<void>('open-queue-drawer', () => {
+		setQueueOpen(true)
+	})
 
 	// Linear Progress Bar drag & hover states
 	const [isDragging, setIsDragging] = useState(false)
@@ -286,18 +263,14 @@ export const BottomPlayerBar: React.FC<BottomPlayerBarProps> = ({
 		}
 		document.addEventListener('visibilitychange', handleVisibility)
 
-		const unlistenMiniPromise = listen<boolean>(
-			'mini-player-visibility-change',
-			(event) => {
-				setIsMainVisible(!event.payload && !document.hidden)
-			},
-		)
-
 		return () => {
 			document.removeEventListener('visibilitychange', handleVisibility)
-			unlistenMiniPromise.then((unlisten) => unlisten())
 		}
 	}, [])
+
+	useTauriEvent<boolean>('mini-player-visibility-change', (miniVisible) => {
+		setIsMainVisible(!miniVisible && !document.hidden)
+	})
 
 	const isLocalTrack =
 		currentTrack?.source === 'local' ||
@@ -415,7 +388,15 @@ export const BottomPlayerBar: React.FC<BottomPlayerBarProps> = ({
 					setDuration(event.duration || 0)
 				}
 			}
+			if (event.type === 'volumechange') {
+				setVolume(desktopAudioEngine.getVolume())
+				setIsMuted(desktopAudioEngine.isMuted())
+			}
 			if (event.type === 'ended') {
+				if (sleepTimerService.consumeEndOfTrackStop()) {
+					setIsPlaying(false)
+					return
+				}
 				const prevUniqueKey = desktopAudioEngine.getCurrentTrack()?.uniqueKey
 				const nextTrack = next()
 				if (!nextTrack) {
@@ -645,14 +626,9 @@ export const BottomPlayerBar: React.FC<BottomPlayerBarProps> = ({
 	}
 
 	const toggleMute = () => {
-		if (isMuted) {
-			const restoreVal = volume > 0 ? volume : 0.5
-			setIsMuted(false)
-			desktopAudioEngine.setVolume(restoreVal)
-		} else {
-			setIsMuted(true)
-			desktopAudioEngine.setVolume(0)
-		}
+		const nextMuted = !desktopAudioEngine.isMuted()
+		desktopAudioEngine.setMuted(nextMuted)
+		setIsMuted(nextMuted)
 	}
 
 	const toggleLoopMode = () => {

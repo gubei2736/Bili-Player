@@ -31,21 +31,14 @@ export const loginQrService = {
 			try {
 				const result = await bilibiliApi.getLoginQrCode()
 				if (result.isOk() && result.value.qrcode_key && result.value.url) {
-					let dataUrl = ''
-					try {
-						dataUrl = await QRCode.toDataURL(result.value.url, {
-							margin: 1,
-							width: 200,
-							color: {
-								dark: '#000000',
-								light: '#ffffff',
-							},
-						})
-					} catch {
-						dataUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(
-							result.value.url,
-						)}`
-					}
+					const dataUrl = await QRCode.toDataURL(result.value.url, {
+						margin: 1,
+						width: 200,
+						color: {
+							dark: '#000000',
+							light: '#ffffff',
+						},
+					})
 
 					const data: CachedQrData = {
 						url: result.value.url,

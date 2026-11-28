@@ -1,9 +1,9 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import App from './App'
-import { DesktopLyricsApp } from './windows/lyrics/DesktopLyricsApp'
-import { setDefaultHttpClient } from '@bbplayer/shared-core'
+import { setDefaultHttpClient, setDefaultStateStorage } from '@bbplayer/shared-core'
 import { DesktopTauriHttpClient } from './api/desktopHttpClient'
+import { createDesktopSqliteStateStorage, initDesktopDatabase } from './db/desktopDb'
+import { logError } from './utils/debugLogger'
 import './styles/globals.css'
 
 import { invoke } from '@tauri-apps/api/core'
@@ -11,21 +11,23 @@ import { invoke } from '@tauri-apps/api/core'
 // Route all API requests through Rust native HTTP engine (CORS & Set-Cookie safe)
 setDefaultHttpClient(new DesktopTauriHttpClient())
 
-import { logError, logDebug } from './utils/debugLogger'
-
-// 全局彻底禁用默认右键上下文菜单（返回、刷新、另存为、打印等），保持桌面播放器原生纯净体验
-document.addEventListener('contextmenu', (e) => {
-	const target = e.target as HTMLElement | null
-	if (
-		target &&
-		(target.tagName === 'INPUT' ||
-			target.tagName === 'TEXTAREA' ||
-			target.isContentEditable)
-	) {
-		return
-	}
-	e.preventDefault()
-}, true)
+// 全局禁用默认右键上下文菜单（保持原生桌面应用体验）
+document.addEventListener(
+	'contextmenu',
+	(e) => {
+		const target = e.target as HTMLElement | null
+		if (
+			target &&
+			(target.tagName === 'INPUT' ||
+				target.tagName === 'TEXTAREA' ||
+				target.isContentEditable)
+		) {
+			return
+		}
+		e.preventDefault()
+	},
+	true,
+)
 
 // 仅在明确的 Debug 构建模式下允许 F12 打开 DevTools
 invoke<boolean>('is_debug_mode')
@@ -72,7 +74,7 @@ class GlobalErrorBoundary extends React.Component<
 				<div className="fixed inset-0 z-[9999] flex flex-col items-center justify-center p-8 bg-[#0b0f17] text-white select-text">
 					<div className="max-w-xl w-full p-6 rounded-2xl bg-rose-950/40 border border-rose-500/30 backdrop-blur-md shadow-2xl space-y-4">
 						<div className="flex items-center gap-3 text-rose-400">
-							<span className="text-xl font-bold">⚠️ 界面渲染异常已拦截</span>
+							<span className="text-xl font-bold">界面渲染异常已拦截</span>
 						</div>
 						<p className="text-xs text-rose-200/80 font-mono bg-black/40 p-3 rounded-lg overflow-auto max-h-40">
 							{this.state.error?.toString()}
@@ -90,9 +92,6 @@ class GlobalErrorBoundary extends React.Component<
 		return this.props.children
 	}
 }
-
-import { MiniPlayerApp } from './windows/mini/MiniPlayerApp'
-import { TrayMenuApp } from './windows/tray/TrayMenuApp'
 
 const isLyricsWindow = window.location.hash.includes('lyrics')
 const isMiniWindow = window.location.hash.includes('mini')
@@ -128,18 +127,63 @@ if (isLyricsWindow || isMiniWindow || isTrayWindow) {
 	}
 }
 
-ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
-	<React.StrictMode>
-		<GlobalErrorBoundary>
-			{isLyricsWindow ? (
-				<DesktopLyricsApp />
-			) : isMiniWindow ? (
-				<MiniPlayerApp />
-			) : isTrayWindow ? (
-				<TrayMenuApp />
-			) : (
+async function bootstrap(): Promise<void> {
+	const rootElement = document.getElementById('root') as HTMLElement
+	const root = ReactDOM.createRoot(rootElement)
+
+	// 根据窗口 hash 按需拆包加载，避免辅助窗口重复实例化主应用、音频引擎与全量 Store
+	if (isLyricsWindow) {
+		const { DesktopLyricsApp } = await import('./windows/lyrics/DesktopLyricsApp')
+		root.render(
+			<React.StrictMode>
+				<GlobalErrorBoundary>
+					<DesktopLyricsApp />
+				</GlobalErrorBoundary>
+			</React.StrictMode>,
+		)
+		return
+	}
+
+	if (isMiniWindow) {
+		const { MiniPlayerApp } = await import('./windows/mini/MiniPlayerApp')
+		root.render(
+			<React.StrictMode>
+				<GlobalErrorBoundary>
+					<MiniPlayerApp />
+				</GlobalErrorBoundary>
+			</React.StrictMode>,
+		)
+		return
+	}
+
+	if (isTrayWindow) {
+		const { TrayMenuApp } = await import('./windows/tray/TrayMenuApp')
+		root.render(
+			<React.StrictMode>
+				<GlobalErrorBoundary>
+					<TrayMenuApp />
+				</GlobalErrorBoundary>
+			</React.StrictMode>,
+		)
+		return
+	}
+
+	// 主窗口在导入 App 及 Zustand stores 前绑定 SQLite 异步持久化存储
+	setDefaultStateStorage(createDesktopSqliteStateStorage())
+	initDesktopDatabase().catch((err) => {
+		console.warn('[Bootstrap] SQLite 初始化提示:', err)
+	})
+
+	const { default: App } = await import('./App')
+	root.render(
+		<React.StrictMode>
+			<GlobalErrorBoundary>
 				<App />
-			)}
-		</GlobalErrorBoundary>
-	</React.StrictMode>,
-)
+			</GlobalErrorBoundary>
+		</React.StrictMode>,
+	)
+}
+
+bootstrap().catch((err) => {
+	logError('Bootstrap', '窗口启动失败', err)
+})

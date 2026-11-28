@@ -33,6 +33,7 @@ import {
 	formatDuration,
 	formatCoverUrl,
 } from '../../utils/trackConverter'
+import { stripHtmlTags } from '../../utils/formatters'
 import { playTrackWithProxy } from '../../audio/playTrackHelper'
 import {
 	getHiddenCollectionIds,
@@ -123,19 +124,17 @@ export const CollectionsView: React.FC<CollectionsViewProps> = ({
 				setTracks(converted)
 				setCollectionTracksCache(col.id, converted)
 			} else {
-				// Fallback to series archives if not a season collection
-				const seriesRes = await bilibiliApi.getSeriesArchivesPage({
+				// Fallback to full series archives if not a season collection
+				const seriesRes = await bilibiliApi.getSeriesAllArchives({
 					seriesId: col.id,
 					mid: col.upper?.mid || userInfo?.mid || 0,
-					pageNumber: 1,
-					pageSize: 50,
 				})
 				if (seriesRes.isOk()) {
 					const archives = seriesRes.value.archives || []
 					const converted: BilibiliTrack[] = archives.map((a, idx) => ({
 						id: a.aid || idx + 1,
 						uniqueKey: `bilibili_${a.bvid}_0`,
-						title: a.title,
+						title: stripHtmlTags(a.title),
 						artist: {
 							id: a.upMid || col.upper?.mid || 0,
 							name: col.upper?.name || '未知UP主',

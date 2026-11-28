@@ -37,6 +37,8 @@ export type PlaybackListener = (event: {
 		| 'ended'
 		| 'error'
 		| 'loadedmetadata'
+		| 'durationchange'
+		| 'volumechange'
 		| 'trackchange'
 	currentTime: number
 	duration: number
@@ -89,6 +91,7 @@ export class DesktopAudioEngine implements AudioEngineContract {
 	private listeners: Set<PlaybackListener> = new Set()
 
 	private currentVolume = 0.5
+	private sleepFadeFactor = 1.0
 	private currentMuted = false
 	private currentPlaybackRate = 1.0
 
@@ -396,6 +399,17 @@ export class DesktopAudioEngine implements AudioEngineContract {
 				})
 				this.emit({
 					type: 'loadedmetadata',
+					currentTime: this.getCurrentTime(),
+					duration: this.getDuration(),
+					track: this.currentTrack,
+				})
+			}
+		})
+
+		audio.addEventListener('durationchange', () => {
+			if (this.activeSlotIndex === id) {
+				this.emit({
+					type: 'durationchange',
 					currentTime: this.getCurrentTime(),
 					duration: this.getDuration(),
 					track: this.currentTrack,
@@ -973,23 +987,48 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		}
 	}
 
+	private applyEffectiveVolumeToSlots(): void {
+		const effective = Math.max(0, Math.min(1, this.currentVolume * this.sleepFadeFactor))
+		for (const slot of this.slots) {
+			slot.audio.volume = effective
+		}
+	}
+
+	/**
+	 * 睡眠定时器专用临时淡出增益系数 (0.0 ~ 1.0)，绝不修改或覆写用户的持久化主音量
+	 */
+	public setSleepFadeFactor(factor: number): void {
+		this.sleepFadeFactor = Math.max(0, Math.min(1, factor))
+		this.applyEffectiveVolumeToSlots()
+	}
+
 	public setVolume(volume: number): void {
 		const clamped = Math.max(0, Math.min(1, volume))
 		this.currentVolume = clamped
-		for (const slot of this.slots) {
-			slot.audio.volume = clamped
+		if (clamped > 0 && this.currentMuted) {
+			this.currentMuted = false
+			for (const slot of this.slots) {
+				slot.audio.muted = false
+			}
 		}
+		this.applyEffectiveVolumeToSlots()
 		try {
 			localStorage.setItem('bbplayer_volume', clamped.toString())
 		} catch {}
+		this.emit({
+			type: 'volumechange',
+			currentTime: this.getCurrentTime(),
+			duration: this.getDuration(),
+			track: this.currentTrack,
+		})
 	}
 
 	public getVolume(): number {
-		return this.activeAudio.volume ?? this.currentVolume
+		return this.currentVolume
 	}
 
 	public isMuted(): boolean {
-		return this.activeAudio.muted ?? this.currentMuted
+		return this.currentMuted
 	}
 
 	public setMuted(muted: boolean): void {
@@ -997,6 +1036,12 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		for (const slot of this.slots) {
 			slot.audio.muted = muted
 		}
+		this.emit({
+			type: 'volumechange',
+			currentTime: this.getCurrentTime(),
+			duration: this.getDuration(),
+			track: this.currentTrack,
+		})
 	}
 
 	public setLoudnessNormalization(enabled: boolean): void {

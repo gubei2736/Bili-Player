@@ -1,9 +1,11 @@
 import Database from '@tauri-apps/plugin-sql'
 import * as schema from '@bbplayer/shared-core/db/schema'
 import { DatabaseQueries, drizzle } from '@bbplayer/shared-core/db'
+import type { StateStorage } from '@bbplayer/shared-core'
 
 let dbInstance: ReturnType<typeof drizzle> | null = null
 let queriesInstance: DatabaseQueries | null = null
+let sqliteConnectionPromise: Promise<Database> | null = null
 
 const INIT_SQL_TABLES = [
 	`CREATE TABLE IF NOT EXISTS artists (
@@ -98,7 +100,133 @@ const INIT_SQL_TABLES = [
     source TEXT,
     updated_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
   );`,
+	`CREATE TABLE IF NOT EXISTS kv_state_store (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
+  );`,
 ]
+
+const MIGRATE_AND_CLEAN_LOCALSTORAGE_KEYS = new Set([
+	'bbplayer_playlist_store',
+	'bbplayer_custom_library_playlists',
+	'bili_player_queue_store',
+	'bbplayer_history_store',
+	'bbplayer_auth_store',
+	'bbplayer_skin_store',
+])
+
+async function getSqliteConnection(): Promise<Database> {
+	if (!sqliteConnectionPromise) {
+		sqliteConnectionPromise = (async () => {
+			const sqlite = await Database.load('sqlite:bbplayer.db')
+			for (const ddl of INIT_SQL_TABLES) {
+				await sqlite.execute(ddl)
+			}
+			return sqlite
+		})()
+	}
+	return sqliteConnectionPromise
+}
+
+/**
+ * 基于 Tauri SQLite (kv_state_store) 的异步 StateStorage 适配器，
+ * 自动兼容并无损迁移历史 localStorage 数据，彻底解除 WebView 5~10MB 配额与主线程序列化卡顿限制。
+ */
+export function createDesktopSqliteStateStorage(): StateStorage {
+	const writeQueue = new Map<string, Promise<void>>()
+
+	const enqueueWrite = (key: string, task: () => Promise<void>): Promise<void> => {
+		const prev = writeQueue.get(key) ?? Promise.resolve()
+		const next = prev.catch(() => {}).then(task)
+		writeQueue.set(key, next)
+		return next
+	}
+
+	return {
+		getItem: async (name: string): Promise<string | null> => {
+			try {
+				const sqlite = await getSqliteConnection()
+				const rows = await sqlite.select<{ value: string }[]>(
+					'SELECT value FROM kv_state_store WHERE key = $1 LIMIT 1',
+					[name],
+				)
+				if (rows.length > 0 && rows[0]?.value !== undefined) {
+					return rows[0].value
+				}
+
+				// 兼容迁移：从旧 localStorage 读取后异步转存至 SQLite，随后清理旧大容量/敏感键
+				if (typeof window !== 'undefined' && window.localStorage) {
+					const legacy = window.localStorage.getItem(name)
+					if (legacy !== null) {
+						await enqueueWrite(name, async () => {
+							await sqlite.execute(
+								'INSERT INTO kv_state_store (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+								[name, legacy, Date.now()],
+							)
+						})
+						if (MIGRATE_AND_CLEAN_LOCALSTORAGE_KEYS.has(name)) {
+							try {
+								window.localStorage.removeItem(name)
+							} catch {}
+						}
+						return legacy
+					}
+				}
+				return null
+			} catch (err) {
+				console.warn(`[DesktopDb] 读取状态 ${name} 回退 localStorage:`, err)
+				try {
+					return typeof window !== 'undefined' ? window.localStorage.getItem(name) : null
+				} catch {
+					return null
+				}
+			}
+		},
+
+		setItem: async (name: string, value: string): Promise<void> => {
+			try {
+				const sqlite = await getSqliteConnection()
+				await enqueueWrite(name, async () => {
+					await sqlite.execute(
+						'INSERT INTO kv_state_store (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+						[name, value, Date.now()],
+					)
+				})
+				if (
+					MIGRATE_AND_CLEAN_LOCALSTORAGE_KEYS.has(name) &&
+					typeof window !== 'undefined' &&
+					window.localStorage
+				) {
+					try {
+						window.localStorage.removeItem(name)
+					} catch {}
+				}
+			} catch (err) {
+				console.warn(`[DesktopDb] 写入 SQLite 状态 ${name} 失败，尝试兜底 localStorage:`, err)
+				try {
+					if (typeof window !== 'undefined' && window.localStorage) {
+						window.localStorage.setItem(name, value)
+					}
+				} catch {}
+			}
+		},
+
+		removeItem: async (name: string): Promise<void> => {
+			try {
+				const sqlite = await getSqliteConnection()
+				await enqueueWrite(name, async () => {
+					await sqlite.execute('DELETE FROM kv_state_store WHERE key = $1', [name])
+				})
+			} catch {}
+			try {
+				if (typeof window !== 'undefined' && window.localStorage) {
+					window.localStorage.removeItem(name)
+				}
+			} catch {}
+		},
+	}
+}
 
 export async function initDesktopDatabase(): Promise<{
 	db: ReturnType<typeof drizzle>
@@ -109,14 +237,8 @@ export async function initDesktopDatabase(): Promise<{
 	}
 
 	try {
-		const sqlite = await Database.load('sqlite:bbplayer.db')
+		const sqlite = await getSqliteConnection()
 
-		// Run automated schema migrations / creation
-		for (const ddl of INIT_SQL_TABLES) {
-			await sqlite.execute(ddl)
-		}
-
-		// Drizzle SQLite Proxy adapter for Tauri plugin-sql
 		const db = drizzle(
 			async (sqlQuery: string, params: unknown[], method: 'all' | 'run' | 'get' | 'values') => {
 				try {
@@ -125,7 +247,6 @@ export async function initDesktopDatabase(): Promise<{
 							sqlQuery,
 							params as any[],
 						)
-						// Drizzle sqlite-proxy values expects an array of arrays
 						const values = rows.map((r) => Object.values(r))
 						return { rows: method === 'values' ? values : (rows as any) }
 					} else {

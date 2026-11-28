@@ -11,6 +11,7 @@ import {
 	parseTimeTag,
 	type SplLyricData,
 } from '@bbplayer/splash'
+import { getDatabaseQueries } from '../db/desktopDb'
 
 export interface UnifiedLyricResult {
 	trackKey: string
@@ -159,6 +160,14 @@ export function getStoredCustomLyric(trackKey: string): string | null {
 export function setStoredCustomLyric(trackKey: string, splContent: string): void {
 	try {
 		localStorage.setItem(LYRIC_STORAGE_PREFIX + trackKey, splContent)
+		lyricService.invalidateTrackCache(trackKey)
+		getDatabaseQueries()
+			?.saveLyricsCache({
+				trackKey,
+				splContent,
+				source: 'custom',
+			})
+			.catch(() => {})
 		window.dispatchEvent(
 			new CustomEvent('bbplayer:custom-lyric-change', {
 				detail: { trackKey, splContent },
@@ -565,6 +574,16 @@ export function mergeLyricsToSpl(
 
 export class LyricService {
 	private rawCache = new Map<string, RawLyricEntry>()
+	private resolvedLyricCache = new Map<string, UnifiedLyricResult | null>()
+	private inFlightTrackMap = new Map<string, Promise<UnifiedLyricResult | null>>()
+
+	public invalidateTrackCache(trackKey: string): void {
+		for (const key of this.resolvedLyricCache.keys()) {
+			if (key.startsWith(`${trackKey}|`)) {
+				this.resolvedLyricCache.delete(key)
+			}
+		}
+	}
 
 	// Reapply display options in memory without network request
 	reapplyOptions(
@@ -741,25 +760,72 @@ export class LyricService {
 		return null
 	}
 
-	// 1. Auto fetch & match lyrics from multi-sources
+	// 1. Auto fetch & match lyrics from multi-sources (含内存缓存与并发请求去重)
 	async fetchLyricForTrack(
 		track: Track,
 		forceFresh = false,
 		options?: { showTranslation?: boolean; showRomaji?: boolean },
 	): Promise<UnifiedLyricResult | null> {
 		const trackKey = track.uniqueKey
-		const customLyric = getStoredCustomLyric(trackKey)
-		const offsetMs = getStoredLyricOffset(trackKey)
+		const showTrans = options?.showTranslation ?? getLyricOptionTranslation()
+		const showRoma = options?.showRomaji ?? getLyricOptionRomaji()
+		const preferredSource = getPreferredLyricSource()
+		const cacheSlotKey = `${trackKey}|${preferredSource}|${showTrans}|${showRoma}`
 
-		if (!forceFresh && customLyric) {
-			return {
-				trackKey,
-				splContent: customLyric,
-				source: 'custom',
-				title: track.title,
-				artist: track.artist?.name || '',
-				offsetMs,
+		if (!forceFresh) {
+			const customLyric = getStoredCustomLyric(trackKey)
+			const offsetMs = getStoredLyricOffset(trackKey)
+			if (customLyric) {
+				return {
+					trackKey,
+					splContent: customLyric,
+					source: 'custom',
+					title: track.title,
+					artist: track.artist?.name || '',
+					offsetMs,
+				}
 			}
+
+			// 内存 rawCache 直接重组合，无需重新发网
+			const rawEntry = this.rawCache.get(trackKey)
+			if (rawEntry && rawEntry.lrc) {
+				return {
+					trackKey,
+					splContent: mergeLyricsToSpl(
+						rawEntry.lrc,
+						rawEntry.tlyric,
+						rawEntry.romalrc,
+						{ showTranslation: showTrans, showRomaji: showRoma },
+					),
+					source: rawEntry.source,
+					title: rawEntry.title,
+					artist: rawEntry.artist,
+					offsetMs,
+				}
+			}
+
+			if (this.resolvedLyricCache.has(cacheSlotKey)) {
+				return this.resolvedLyricCache.get(cacheSlotKey) ?? null
+			}
+
+			// 查询 SQLite 持久化歌词缓存（含历史自定义与在线匹配歌词）
+			try {
+				const dbCached = await getDatabaseQueries()?.getLyricsCache(trackKey)
+				if (dbCached?.splContent) {
+					if (dbCached.source === 'custom' || getAutoMatchLyricsEnabled()) {
+						const cachedResult: UnifiedLyricResult = {
+							trackKey,
+							splContent: dbCached.splContent,
+							source: (dbCached.source as UnifiedLyricResult['source']) || 'netease',
+							title: track.title,
+							artist: track.artist?.name || '',
+							offsetMs,
+						}
+						this.resolvedLyricCache.set(cacheSlotKey, cachedResult)
+						return cachedResult
+					}
+				}
+			} catch {}
 		}
 
 		// 若关闭了自动匹配歌词，且不是用户主动触发重新匹配 (forceFresh)，则跳过在线搜索
@@ -767,48 +833,73 @@ export class LyricService {
 			return null
 		}
 
-		let queryTitle = cleanTrackTitle(track.title) || track.title
-		let queryArtist =
-			track.artist?.name && track.artist.name !== '未知UP主' && track.artist.name !== '未知歌手'
-				? track.artist.name
-				: ''
-
-		if (track.source === 'bilibili') {
-			const bili = track as BilibiliTrack
-			if (bili.bilibiliMetadata?.isMultiPage && bili.bilibiliMetadata?.pagePart) {
-				queryTitle = cleanTrackTitle(bili.bilibiliMetadata.pagePart) || bili.bilibiliMetadata.pagePart
+		if (!forceFresh) {
+			const existingPromise = this.inFlightTrackMap.get(cacheSlotKey)
+			if (existingPromise) {
+				return existingPromise
 			}
-			if (bili.bilibiliMetadata?.mainTrackTitle) {
-				const mainClean = cleanTrackTitle(bili.bilibiliMetadata.mainTrackTitle)
-				const possibleArtist = mainClean.split(/[\s·-]+/)[0]
-				if (possibleArtist && !queryTitle.includes(possibleArtist) && possibleArtist.length >= 2) {
-					queryArtist = possibleArtist
+		}
+
+		const fetchTask = (async (): Promise<UnifiedLyricResult | null> => {
+			let queryTitle = cleanTrackTitle(track.title) || track.title
+			let queryArtist =
+				track.artist?.name && track.artist.name !== '未知UP主' && track.artist.name !== '未知歌手'
+					? track.artist.name
+					: ''
+
+			if (track.source === 'bilibili') {
+				const bili = track as BilibiliTrack
+				if (bili.bilibiliMetadata?.isMultiPage && bili.bilibiliMetadata?.pagePart) {
+					queryTitle = cleanTrackTitle(bili.bilibiliMetadata.pagePart) || bili.bilibiliMetadata.pagePart
+				}
+				if (bili.bilibiliMetadata?.mainTrackTitle) {
+					const mainClean = cleanTrackTitle(bili.bilibiliMetadata.mainTrackTitle)
+					const possibleArtist = mainClean.split(/[\s·-]+/)[0]
+					if (possibleArtist && !queryTitle.includes(possibleArtist) && possibleArtist.length >= 2) {
+						queryArtist = possibleArtist
+					}
 				}
 			}
+
+			const searchKeyword = `${queryTitle} ${queryArtist}`.trim()
+			let result: UnifiedLyricResult | null = null
+
+			if (preferredSource === 'netease') {
+				result = await this.tryFetchNetease(searchKeyword, trackKey, options)
+				if (!result) {
+					result = await this.tryFetchQQMusic(searchKeyword, trackKey, track.duration, options)
+				}
+			} else {
+				result = await this.tryFetchQQMusic(searchKeyword, trackKey, track.duration, options)
+				if (!result) {
+					result = await this.tryFetchNetease(searchKeyword, trackKey, options)
+				}
+			}
+
+			this.resolvedLyricCache.set(cacheSlotKey, result)
+			if (result?.splContent) {
+				getDatabaseQueries()
+					?.saveLyricsCache({
+						trackKey,
+						splContent: result.splContent,
+						source: result.source,
+					})
+					.catch(() => {})
+			}
+			return result
+		})()
+
+		if (!forceFresh) {
+			this.inFlightTrackMap.set(cacheSlotKey, fetchTask)
 		}
 
-		const searchKeyword = `${queryTitle} ${queryArtist}`.trim()
-		const preferredSource = getPreferredLyricSource()
-
-		if (preferredSource === 'netease') {
-			// 网易云优先
-			const neteaseResult = await this.tryFetchNetease(searchKeyword, trackKey, options)
-			if (neteaseResult) return neteaseResult
-
-			// 回退 QQ 音乐
-			const qqResult = await this.tryFetchQQMusic(searchKeyword, trackKey, track.duration, options)
-			if (qqResult) return qqResult
-		} else {
-			// 默认 QQ 音乐优先
-			const qqResult = await this.tryFetchQQMusic(searchKeyword, trackKey, track.duration, options)
-			if (qqResult) return qqResult
-
-			// 回退 网易云
-			const neteaseResult = await this.tryFetchNetease(searchKeyword, trackKey, options)
-			if (neteaseResult) return neteaseResult
+		try {
+			return await fetchTask
+		} finally {
+			if (this.inFlightTrackMap.get(cacheSlotKey) === fetchTask) {
+				this.inFlightTrackMap.delete(cacheSlotKey)
+			}
 		}
-
-		return null
 	}
 
 	private candidateRawCache = new Map<string, Promise<RawLyricEntry | null>>()

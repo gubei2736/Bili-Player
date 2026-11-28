@@ -70,4 +70,5 @@ bilibili_skin_exp
 codedb.snapshot
 release/
 docs/
+.test-dist/
 

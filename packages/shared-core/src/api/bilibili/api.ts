@@ -600,15 +600,149 @@ export class BilibiliApi {
 		collectionId: number
 		signal?: AbortSignal
 	}): ResultAsync<BilibiliCollectionAllContents, BilibiliApiError> {
-		return this.client.get<BilibiliCollectionAllContents>({
-			endpoint: '/x/space/fav/season/list',
-			params: {
-				season_id: collectionId.toString(),
-				ps: '20',
-				pn: '1',
-			},
-			signal,
-		})
+		return ResultAsync.fromPromise(
+			(async () => {
+				const pageSize = 100
+				const firstRes = await this.client.get<BilibiliCollectionAllContents>({
+					endpoint: '/x/space/fav/season/list',
+					params: {
+						season_id: collectionId.toString(),
+						ps: String(pageSize),
+						pn: '1',
+					},
+					signal,
+				})
+				if (firstRes.isErr()) {
+					throw firstRes.error
+				}
+
+				const info = firstRes.value.info
+				const allMedias = [...(firstRes.value.medias ?? [])]
+				const seenBvids = new Set(allMedias.map((m) => m.bvid))
+				const totalCount = info?.media_count ?? allMedias.length
+
+				let pageNum = 2
+				let lastBatchLen = allMedias.length
+				while (
+					allMedias.length < totalCount &&
+					lastBatchLen > 0 &&
+					pageNum <= 50
+				) {
+					if (signal?.aborted) break
+					const nextRes = await this.client.get<BilibiliCollectionAllContents>({
+						endpoint: '/x/space/fav/season/list',
+						params: {
+							season_id: collectionId.toString(),
+							ps: String(pageSize),
+							pn: String(pageNum),
+						},
+						signal,
+					})
+					if (nextRes.isErr()) break
+					const batch = nextRes.value.medias ?? []
+					lastBatchLen = batch.length
+					if (batch.length === 0) break
+
+					let addedThisPage = 0
+					for (const item of batch) {
+						if (!seenBvids.has(item.bvid)) {
+							seenBvids.add(item.bvid)
+							allMedias.push(item)
+							addedThisPage++
+						}
+					}
+					if (addedThisPage === 0) break
+					pageNum++
+				}
+
+				return {
+					info,
+					medias: allMedias,
+				}
+			})(),
+			(e) =>
+				e instanceof BilibiliApiError
+					? e
+					: new BilibiliApiError({
+							message: e instanceof Error ? e.message : String(e),
+							type: 'RequestFailed',
+						}),
+		)
+	}
+
+	getSeriesAllArchives({
+		seriesId,
+		mid,
+		signal,
+	}: {
+		seriesId: number
+		mid: number
+		signal?: AbortSignal
+	}): ResultAsync<BilibiliSeriesArchives, BilibiliApiError> {
+		return ResultAsync.fromPromise(
+			(async () => {
+				const pageSize = 100
+				const firstRes = await this.getSeriesArchivesPage({
+					seriesId,
+					mid,
+					pageNumber: 1,
+					pageSize,
+					signal,
+				})
+				if (firstRes.isErr()) {
+					throw firstRes.error
+				}
+
+				const pageMeta = firstRes.value.page
+				const allArchives = [...(firstRes.value.archives ?? [])]
+				const seenBvids = new Set(allArchives.map((a) => a.bvid))
+				const totalCount = pageMeta?.total ?? allArchives.length
+
+				let pageNum = 2
+				let lastBatchLen = allArchives.length
+				while (
+					allArchives.length < totalCount &&
+					lastBatchLen > 0 &&
+					pageNum <= 50
+				) {
+					if (signal?.aborted) break
+					const nextRes = await this.getSeriesArchivesPage({
+						seriesId,
+						mid,
+						pageNumber: pageNum,
+						pageSize,
+						signal,
+					})
+					if (nextRes.isErr()) break
+					const batch = nextRes.value.archives ?? []
+					lastBatchLen = batch.length
+					if (batch.length === 0) break
+
+					let addedThisPage = 0
+					for (const item of batch) {
+						if (!seenBvids.has(item.bvid)) {
+							seenBvids.add(item.bvid)
+							allArchives.push(item)
+							addedThisPage++
+						}
+					}
+					if (addedThisPage === 0) break
+					pageNum++
+				}
+
+				return {
+					page: pageMeta,
+					archives: allArchives,
+				}
+			})(),
+			(e) =>
+				e instanceof BilibiliApiError
+					? e
+					: new BilibiliApiError({
+							message: e instanceof Error ? e.message : String(e),
+							type: 'RequestFailed',
+						}),
+		)
 	}
 
 	getSeriesMetadata({

@@ -75,6 +75,7 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 		setExportSuccess(false)
 		setError(null)
 		setResolvedSpec(null)
+		setCachedPath(null)
 		if (isOpen && track) {
 			const savedExportDir = localStorage.getItem('bili_player_export_dir')
 
@@ -83,53 +84,60 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 				const bvid = bili.bilibiliMetadata.bvid
 				const cid = bili.bilibiliMetadata.cid || 0
 
-				if (cid) {
-					invoke<string | null>('get_cached_track_path', { bvid, cid })
-						.then((path) => setCachedPath(path))
-						.catch(() => setCachedPath(null))
-				} else {
-					setCachedPath(null)
-				}
-
-				// 预解析最高音质规格
-				bilibiliApi
-					.getAudioStream({
+				// 先解析当前账号可获得的最高音质档位，再按 exact quality 查询对应磁盘缓存
+				Promise.resolve(
+					bilibiliApi.getAudioStream({
 						bvid,
 						cid: cid || 0,
 						audioQuality: 30280,
 						enableDolby: true,
 						enableHiRes: true,
-					})
+					}),
+				)
 					.then((res) => {
 						if (res.isOk()) {
 							const q = res.value.quality
 							const isFlac = q === 30251 || res.value.codecs?.toLowerCase().includes('flac')
 							const isDolby = q === 30250 || res.value.codecs?.toLowerCase().includes('ec-3')
-							let specInfo = {
+							let specInfo: {
+								label: string
+								ext: 'flac' | 'm4a'
+								color: string
+							} = {
 								label: '标准 AAC 音质',
-								ext: 'm4a' as const,
+								ext: 'm4a',
 								color: 'bg-sky-500/15 text-sky-400 border-sky-500/20',
 							}
 							if (isFlac) {
 								specInfo = {
 									label: '大会员 Hi-Res 无损音质 (FLAC)',
-									ext: 'flac' as const,
+									ext: 'flac',
 									color: 'bg-amber-500/20 text-amber-300 border-amber-500/30 font-semibold',
 								}
 							} else if (isDolby) {
 								specInfo = {
 									label: '大会员 杜比全景声 (Dolby Atmos)',
-									ext: 'm4a' as const,
+									ext: 'm4a',
 									color: 'bg-purple-500/20 text-purple-300 border-purple-500/30 font-semibold',
 								}
 							} else if (q === 30280) {
 								specInfo = {
-									label: '高规格 192K (AAC)',
-									ext: 'm4a' as const,
+									label: '高规格 320K (AAC)',
+									ext: 'm4a',
 									color: 'bg-[#00AEEC]/15 text-[#00AEEC] border-[#00AEEC]/30',
 								}
 							}
 							setResolvedSpec(specInfo)
+
+							if (cid && q) {
+								invoke<string | null>('get_cached_track_path', {
+									bvid,
+									cid,
+									quality: q,
+								})
+									.then((path) => setCachedPath(path))
+									.catch(() => setCachedPath(null))
+							}
 
 							// 调整后缀名
 							const currentName = `${track.title} - ${
@@ -191,7 +199,7 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 			let streamUrl: string | null = null
 			let finalCachedPath = cachedPath
 
-			if (!finalCachedPath && track.source === 'bilibili') {
+			if (track.source === 'bilibili') {
 				const bili = track as BilibiliTrack
 				const bvid = bili.bilibiliMetadata.bvid
 				let cid = bili.bilibiliMetadata.cid
@@ -212,24 +220,32 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 					throw new Error('未能获取该歌曲的音频流分 P 标识 (CID)')
 				}
 
-				// 检查本地是否有对应缓存
-				try {
-					finalCachedPath = await invoke<string | null>('get_cached_track_path', { bvid, cid })
-				} catch {}
+				// 先以最高规格（Hi-Res / 杜比 / 320K AAC）拉取目标音质 ID
+				const streamRes = await bilibiliApi.getAudioStream({
+					bvid,
+					cid,
+					audioQuality: 30280,
+					enableDolby: true,
+					enableHiRes: true,
+				})
 
-				if (!finalCachedPath) {
-					// 优先以最高规格（Hi-Res / 杜比 / 192K AAC）拉取音频流
-					const streamRes = await bilibiliApi.getAudioStream({
+				if (streamRes.isErr()) {
+					throw new Error(`获取音频流失败: ${streamRes.error.message}`)
+				}
+				const targetQuality = streamRes.value.quality
+
+				// 仅当本地存在同 quality 缓存时才复用，避免误将低码率缓存作为高规格/FLAC 导出
+				try {
+					finalCachedPath = await invoke<string | null>('get_cached_track_path', {
 						bvid,
 						cid,
-						audioQuality: 30280,
-						enableDolby: true,
-						enableHiRes: true,
+						quality: targetQuality,
 					})
+				} catch {
+					finalCachedPath = null
+				}
 
-					if (streamRes.isErr()) {
-						throw new Error(`获取音频流失败: ${streamRes.error.message}`)
-					}
+				if (!finalCachedPath) {
 					streamUrl = streamRes.value.url
 				}
 			}
@@ -243,7 +259,7 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 				}
 			} catch {}
 
-			await invoke('export_cached_track_to_m4a', {
+			await invoke('export_track_audio', {
 				params: {
 					cached_file_path: finalCachedPath,
 					stream_url: streamUrl,
@@ -372,7 +388,7 @@ export const ExportTrackModal: React.FC<ExportTrackModalProps> = ({
 								</button>
 							</div>
 							<p className="text-[10px] text-muted-foreground leading-relaxed">
-								将自动按当前账号权限最高规格拉取并保存（Hi-Res 无损 FLAC / 杜比全景声 / 192K AAC），内嵌高清封面、歌词与元数据标签。
+								将自动按当前账号权限最高规格拉取并保存（Hi-Res 无损 FLAC / 杜比全景声 / 320K AAC），内嵌高清封面、歌词与元数据标签。
 							</p>
 						</div>
 

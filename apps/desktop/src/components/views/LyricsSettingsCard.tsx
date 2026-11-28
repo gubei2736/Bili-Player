@@ -113,9 +113,9 @@ export const LyricsSettingsCard: React.FC = () => {
 					<div className="flex items-center gap-1.5 p-1 rounded-xl bg-white/5 border border-white/5 shrink-0">
 						<button
 							type="button"
-							onClick={() => handleChangePreferredSource('qq')}
+							onClick={() => handleChangePreferredSource('qqmusic')}
 							className={`px-2.5 py-1 text-[11px] rounded-lg transition-all ${
-								preferredSource === 'qq'
+								preferredSource === 'qqmusic'
 									? 'bg-emerald-600 text-white shadow-sm font-semibold'
 									: 'text-muted-foreground hover:text-emerald-400'
 							}`}

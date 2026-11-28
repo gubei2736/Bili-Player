@@ -510,6 +510,7 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
 							return (
 								<div
 									key={track.uniqueKey}
+									style={{ contentVisibility: 'auto', containIntrinsicSize: '0 56px' }}
 									onClick={() => handlePlayTrack(track, idx)}
 									className={`grid grid-cols-12 items-center px-3 py-2.5 rounded-xl hover:bg-white/5 transition-colors cursor-pointer group ${
 										isCurrentPlaying ? 'bg-primary/10 text-primary' : 'text-foreground'
@@ -530,6 +531,8 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
 										<img
 											src={track.coverUrl || undefined}
 											alt={track.title}
+											loading="lazy"
+											decoding="async"
 											referrerPolicy="no-referrer"
 											className="w-9 h-9 rounded-lg object-cover flex-shrink-0 border border-white/10"
 											onError={(e) => {

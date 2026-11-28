@@ -129,21 +129,70 @@ pub fn set_ignore_cursor_events(
         .map_err(|e| e.to_string())
 }
 
+/// 创建或获取桌面歌词窗口（按需实例化，节省启动内存）
+fn get_or_create_lyrics_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("lyrics") {
+        return Ok(win);
+    }
+    let win = tauri::WebviewWindowBuilder::new(
+        app,
+        "lyrics",
+        tauri::WebviewUrl::App("index.html#lyrics".into()),
+    )
+    .title("Bili Player - 桌面歌词")
+    .inner_size(800.0, 140.0)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("创建桌面歌词窗口失败: {}", e))?;
+    setup_lyrics_window(&win);
+    Ok(win)
+}
+
+/// 创建或获取迷你播放器窗口（按需实例化，节省启动内存）
+fn get_or_create_mini_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("mini") {
+        return Ok(win);
+    }
+    let win = tauri::WebviewWindowBuilder::new(
+        app,
+        "mini",
+        tauri::WebviewUrl::App("index.html#mini".into()),
+    )
+    .title("Bili Player - 迷你播放器")
+    .inner_size(390.0, 94.0)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("创建迷你播放器窗口失败: {}", e))?;
+    setup_mini_window(&win);
+    Ok(win)
+}
+
 /// Tauri Command: Toggle lyrics window mouse penetration lock
 #[tauri::command]
 pub fn toggle_lyrics_lock(app: AppHandle) -> Result<bool, String> {
     let new_state = !crate::shortcuts::LYRICS_IGNORE_CURSOR.load(Ordering::SeqCst);
     crate::shortcuts::LYRICS_IGNORE_CURSOR.store(new_state, Ordering::SeqCst);
-    if let Some(lyrics_win) = app.get_webview_window("lyrics") {
-        setup_lyrics_window(&lyrics_win);
-        // 如果用户在歌词窗口未显示时右键锁定，自动先显示歌词窗口，防止“隐式盲锁”
-        if let Ok(false) = lyrics_win.is_visible() {
-            let _ = lyrics_win.show();
-            let _ = app.emit("lyrics-visibility-change", true);
-            let _ = app.emit("lyrics-request-initial-sync", ());
-        }
-        let _ = lyrics_win.set_ignore_cursor_events(new_state);
+    let lyrics_win = get_or_create_lyrics_window(&app)?;
+    setup_lyrics_window(&lyrics_win);
+    // 如果用户在歌词窗口未显示时右键锁定，自动先显示歌词窗口，防止“隐式盲锁”
+    if let Ok(false) = lyrics_win.is_visible() {
+        let _ = lyrics_win.show();
+        let _ = app.emit("lyrics-visibility-change", true);
+        let _ = app.emit("lyrics-request-initial-sync", ());
     }
+    let _ = lyrics_win.set_ignore_cursor_events(new_state);
     let _ = app.emit("lyrics-lock-change", new_state);
     Ok(new_state)
 }
@@ -151,27 +200,24 @@ pub fn toggle_lyrics_lock(app: AppHandle) -> Result<bool, String> {
 /// Tauri Command: Show or hide lyrics window without stealing OS focus from fullscreen games/apps
 #[tauri::command]
 pub fn toggle_lyrics_window(app: AppHandle) -> Result<bool, String> {
-    if let Some(lyrics_win) = app.get_webview_window("lyrics") {
-        let is_visible = lyrics_win.is_visible().map_err(|e| e.to_string())?;
-        if is_visible {
-            lyrics_win.hide().map_err(|e| e.to_string())?;
-            let _ = app.emit("lyrics-visibility-change", false);
-            Ok(false)
-        } else {
-            lyrics_win.show().map_err(|e| e.to_string())?;
-
-            // 重新确保穿透状态在窗口重新 show() 后依然生效，且不调用 set_focus() 避免打断用户当前全屏应用
-            let is_locked = crate::shortcuts::LYRICS_IGNORE_CURSOR.load(Ordering::SeqCst);
-            setup_lyrics_window(&lyrics_win);
-            let _ = lyrics_win.set_ignore_cursor_events(is_locked);
-            let _ = app.emit("lyrics-visibility-change", true);
-            let _ = app.emit("lyrics-lock-change", is_locked);
-            let _ = app.emit("lyrics-request-initial-sync", ());
-
-            Ok(true)
-        }
+    let lyrics_win = get_or_create_lyrics_window(&app)?;
+    let is_visible = lyrics_win.is_visible().map_err(|e| e.to_string())?;
+    if is_visible {
+        lyrics_win.hide().map_err(|e| e.to_string())?;
+        let _ = app.emit("lyrics-visibility-change", false);
+        Ok(false)
     } else {
-        Err("Lyrics window not found".to_string())
+        lyrics_win.show().map_err(|e| e.to_string())?;
+
+        // 重新确保穿透状态在窗口重新 show() 后依然生效，且不调用 set_focus() 避免打断用户当前全屏应用
+        let is_locked = crate::shortcuts::LYRICS_IGNORE_CURSOR.load(Ordering::SeqCst);
+        setup_lyrics_window(&lyrics_win);
+        let _ = lyrics_win.set_ignore_cursor_events(is_locked);
+        let _ = app.emit("lyrics-visibility-change", true);
+        let _ = app.emit("lyrics-lock-change", is_locked);
+        let _ = app.emit("lyrics-request-initial-sync", ());
+
+        Ok(true)
     }
 }
 
@@ -240,13 +286,20 @@ pub fn open_debug_log_file() {
     }
 }
 
-/// Tauri Command: Open external URL with system default web browser
+/// Tauri Command: Open external URL with system default web browser (仅允许 HTTP/HTTPS 协议)
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "无效的 URL 格式".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("安全限制：仅允许打开 HTTP 或 HTTPS 外部链接".to_string());
+    }
+    let safe_url = parsed.to_string();
+
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("rundll32")
-            .args(&["url.dll,FileProtocolHandler", &url])
+            .args(&["url.dll,FileProtocolHandler", &safe_url])
             .spawn()
             .map_err(|e| format!("Failed to open URL: {}", e))?;
         Ok(())
@@ -254,7 +307,7 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         std::process::Command::new("open")
-            .arg(&url)
+            .arg(&safe_url)
             .spawn()
             .map_err(|e| format!("Failed to open URL: {}", e))?;
         Ok(())
@@ -280,32 +333,46 @@ pub fn is_lyrics_locked() -> bool {
     crate::shortcuts::LYRICS_IGNORE_CURSOR.load(Ordering::SeqCst)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlayerControlPayload {
+    pub kind: String,
+    pub action: Option<String>,
+    pub position: Option<f64>,
+    pub index: Option<usize>,
+    pub seq: u64,
+}
+
+fn emit_player_control(app: &AppHandle, payload: PlayerControlPayload) {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("player-control", &payload);
+    } else {
+        let _ = app.emit("player-control", &payload);
+    }
+}
+
 /// Tauri Command: Toggle Mini Player mode (hide main, show mini or vice versa)
 #[tauri::command]
 pub fn toggle_mini_player(app: AppHandle) -> Result<bool, String> {
-    if let (Some(main_win), Some(mini_win)) = (
-        app.get_webview_window("main"),
-        app.get_webview_window("mini"),
-    ) {
-        let is_mini_visible = mini_win.is_visible().unwrap_or(false);
-        if is_mini_visible {
-            let _ = mini_win.hide();
-            let _ = main_win.unminimize();
-            let _ = main_win.show();
-            let _ = main_win.set_focus();
-            let _ = app.emit("mini-player-visibility-change", false);
-            Ok(false)
-        } else {
-            let _ = main_win.hide();
-            setup_mini_window(&mini_win);
-            let _ = mini_win.show();
-            let _ = mini_win.set_focus();
-            let _ = app.emit("mini-player-visibility-change", true);
-            let _ = app.emit("mini-player-request-sync", ());
-            Ok(true)
-        }
+    let main_win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    let mini_win = get_or_create_mini_window(&app)?;
+    let is_mini_visible = mini_win.is_visible().unwrap_or(false);
+    if is_mini_visible {
+        let _ = mini_win.hide();
+        let _ = main_win.unminimize();
+        let _ = main_win.show();
+        let _ = main_win.set_focus();
+        let _ = app.emit("mini-player-visibility-change", false);
+        Ok(false)
     } else {
-        Err("Window not found".to_string())
+        let _ = main_win.hide();
+        setup_mini_window(&mini_win);
+        let _ = mini_win.show();
+        let _ = mini_win.set_focus();
+        let _ = app.emit("mini-player-visibility-change", true);
+        let _ = app.emit("mini-player-request-sync", ());
+        Ok(true)
     }
 }
 
@@ -377,51 +444,76 @@ pub fn show_tray_menu(app: AppHandle) -> Result<(), String> {
 /// Tauri Command: Trigger playback actions from mini player / tray (play_pause, prev_track, next_track)
 #[tauri::command]
 pub fn trigger_player_action(app: AppHandle, action: String) {
-    if let Some(main_win) = app.get_webview_window("main") {
-        if let Ok(json_id) = serde_json::to_string(&action) {
-            let script = format!(
-                "if (typeof window.__triggerGlobalShortcut === 'function') {{ window.__triggerGlobalShortcut({}); }}",
-                json_id
-            );
-            let _ = main_win.eval(&script);
-        }
-    }
+    emit_player_control(
+        &app,
+        PlayerControlPayload {
+            kind: "action".to_string(),
+            action: Some(action),
+            position: None,
+            index: None,
+            seq: crate::shortcuts::next_shortcut_seq(),
+        },
+    );
 }
 
 /// Tauri Command: Seek player progress from mini player / UI
 #[tauri::command]
 pub fn player_seek(app: AppHandle, position: f64) {
-    if let Some(main_win) = app.get_webview_window("main") {
-        let script = format!(
-            "if (typeof window.__bbplayer_seek === 'function') {{ window.__bbplayer_seek({}); }}",
-            position
-        );
-        let _ = main_win.eval(&script);
-    }
+    emit_player_control(
+        &app,
+        PlayerControlPayload {
+            kind: "seek".to_string(),
+            action: None,
+            position: Some(position),
+            index: None,
+            seq: crate::shortcuts::next_shortcut_seq(),
+        },
+    );
 }
 
 /// Tauri Command: Toggle player mute state
 #[tauri::command]
 pub fn player_toggle_mute(app: AppHandle) {
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.eval("if (typeof window.__bbplayer_toggle_mute === 'function') { window.__bbplayer_toggle_mute(); }");
-    }
+    emit_player_control(
+        &app,
+        PlayerControlPayload {
+            kind: "toggle_mute".to_string(),
+            action: None,
+            position: None,
+            index: None,
+            seq: crate::shortcuts::next_shortcut_seq(),
+        },
+    );
 }
 
 /// Tauri Command: Toggle player repeat/shuffle mode
 #[tauri::command]
 pub fn player_toggle_mode(app: AppHandle) {
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.eval("if (typeof window.__bbplayer_toggle_mode === 'function') { window.__bbplayer_toggle_mode(); }");
-    }
+    emit_player_control(
+        &app,
+        PlayerControlPayload {
+            kind: "toggle_mode".to_string(),
+            action: None,
+            position: None,
+            index: None,
+            seq: crate::shortcuts::next_shortcut_seq(),
+        },
+    );
 }
 
 /// Tauri Command: Request full player state sync to mini player
 #[tauri::command]
 pub fn player_request_sync(app: AppHandle) {
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.eval("if (typeof window.__bbplayer_broadcast_state === 'function') { window.__bbplayer_broadcast_state(); }");
-    }
+    emit_player_control(
+        &app,
+        PlayerControlPayload {
+            kind: "request_sync".to_string(),
+            action: None,
+            position: None,
+            index: None,
+            seq: crate::shortcuts::next_shortcut_seq(),
+        },
+    );
 }
 
 /// Tauri Command: Expand or collapse the mini player window size (e.g., 94px to 380px)
@@ -463,13 +555,16 @@ pub fn set_mini_player_expanded(app: AppHandle, expanded: bool) -> Result<(), St
 /// Tauri Command: Play track at index in current queue from mini player
 #[tauri::command]
 pub fn play_queue_index(app: AppHandle, index: usize) {
-    if let Some(main_win) = app.get_webview_window("main") {
-        let script = format!(
-            "if (typeof window.__bbplayer_play_index === 'function') {{ window.__bbplayer_play_index({}); }}",
-            index
-        );
-        let _ = main_win.eval(&script);
-    }
+    emit_player_control(
+        &app,
+        PlayerControlPayload {
+            kind: "play_index".to_string(),
+            action: None,
+            position: None,
+            index: Some(index),
+            seq: crate::shortcuts::next_shortcut_seq(),
+        },
+    );
 }
 
 fn calculate_dir_size(path: &std::path::Path) -> u64 {
@@ -487,89 +582,46 @@ fn calculate_dir_size(path: &std::path::Path) -> u64 {
     size
 }
 
-/// Tauri Command: Get total cache size in bytes (EBWebView Cache + audio_cache)
+/// Tauri Command: Get total app audio_cache size in bytes (async + spawn_blocking)
 #[tauri::command]
-pub fn get_app_cache_size(app: AppHandle) -> Result<u64, String> {
-    use tauri::Manager;
-    let mut total_size: u64 = 0;
+pub async fn get_app_cache_size(app: AppHandle) -> Result<u64, String> {
+    let audio_cache = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("audio_cache");
 
-    // 1. EBWebView/Default/Cache & components
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        let eb_cache = std::path::PathBuf::from(local_app_data)
-            .join("com.biliplayer.desktop")
-            .join("EBWebView")
-            .join("Default")
-            .join("Cache");
-        if eb_cache.exists() {
-            total_size += calculate_dir_size(&eb_cache);
-        }
-    }
-
-    // 2. stream_proxy audio_cache
-    if let Ok(cache_dir) = app.path().app_cache_dir() {
-        let audio_cache = cache_dir.join("audio_cache");
+    tokio::task::spawn_blocking(move || {
         if audio_cache.exists() {
-            total_size += calculate_dir_size(&audio_cache);
+            calculate_dir_size(&audio_cache)
+        } else {
+            0
         }
-    }
-
-    Ok(total_size)
+    })
+    .await
+    .map_err(|e| format!("统计缓存体积失败: {}", e))
 }
 
-/// Tauri Command: Clear temporary caches (audio cache + EBWebView cache)
+/// Tauri Command: Clear app audio_cache safely without deleting locked WebView2 files
 #[tauri::command]
-pub fn clear_app_cache(app: AppHandle) -> Result<(), String> {
-    use tauri::Manager;
+pub async fn clear_app_cache(app: AppHandle) -> Result<(), String> {
+    let audio_cache = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("audio_cache");
 
-    // 1. Clear stream_proxy audio_cache
-    if let Ok(cache_dir) = app.path().app_cache_dir() {
-        let audio_cache = cache_dir.join("audio_cache");
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         if audio_cache.exists() {
-            let _ = std::fs::remove_dir_all(&audio_cache);
-            let _ = std::fs::create_dir_all(&audio_cache);
+            std::fs::remove_dir_all(&audio_cache)
+                .map_err(|e| format!("清理音频缓存目录失败: {}", e))?;
         }
-    }
-
-    // 2. Clear EBWebView Cache files (delete files inside EBWebView/Default/Cache)
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        let base_dir = std::path::PathBuf::from(local_app_data);
-        let eb_cache = base_dir
-            .join("com.biliplayer.desktop")
-            .join("EBWebView")
-            .join("Default")
-            .join("Cache");
-        if eb_cache.exists() {
-            if let Ok(entries) = std::fs::read_dir(&eb_cache) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        let _ = std::fs::remove_dir_all(&p);
-                    } else {
-                        let _ = std::fs::remove_file(&p);
-                    }
-                }
-            }
-        }
-
-        // Also prune any leftover junk components
-        let ebwebview = base_dir
-            .join("com.biliplayer.desktop")
-            .join("EBWebView");
-        let junk_dirs = [
-            "component_crx_cache",
-            "WidevineCdm",
-            "Subresource Filter",
-            "Speech Recognition",
-        ];
-        for junk in junk_dirs {
-            let p = ebwebview.join(junk);
-            if p.exists() {
-                let _ = std::fs::remove_dir_all(p);
-            }
-        }
-    }
-
-    Ok(())
+        std::fs::create_dir_all(&audio_cache)
+            .map_err(|e| format!("重建音频缓存目录失败: {}", e))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("清理缓存任务异常: {}", e))?
 }
 
 #[tauri::command]

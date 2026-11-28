@@ -1,22 +1,15 @@
 import { decode } from 'he'
-import { errAsync, okAsync, ResultAsync } from 'neverthrow'
+import { okAsync, errAsync, ResultAsync } from 'neverthrow'
 
 import { bilibiliApi, type BilibiliApi } from '../bilibili/api'
 import { neteaseApi, type NeteaseApi } from '../netease/api'
 import { qqMusicApi, type QQMusicApi } from '../qqmusic/api'
 import type { BilibiliSearchVideo } from '../../types/bilibili'
 import type { GenericPlaylist, GenericTrack } from '../../types/playlist'
-import {
-	cleanString,
-	gaussian,
-	lcsScore,
-	parseDurationString,
-} from './matching'
+import { selectBestMatchVideo } from './matching'
 
 const MIN_DELAY = 1200
 const SEARCH_TIMEOUT = 15_000
-const BLACKLIST_ZONES = new Set([26, 29, 31, 201, 238])
-const PRIORITY_ZONES = new Set([193, 130, 267])
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -60,7 +53,11 @@ export class ExternalPlaylistService {
 	public fetchExternalPlaylist(
 		playlistId: string,
 		source: 'netease' | 'qq',
+		signal?: AbortSignal,
 	): ResultAsync<{ playlist: GenericPlaylist; tracks: GenericTrack[] }, Error> {
+		if (signal?.aborted) {
+			return errAsync(new Error('Aborted'))
+		}
 		if (source === 'netease') {
 			return this.nApi
 				.getPlaylist(playlistId)
@@ -236,28 +233,11 @@ export class ExternalPlaylistService {
 		)
 	}
 
-	private findBestMatchSimple(
+	public findBestMatchSimple(
 		results: BilibiliSearchVideo[],
 		targetSong: GenericTrack,
 	): BilibiliSearchVideo | null {
-		const targetDurationSec = targetSong.duration / 1000
-
-		for (const video of results) {
-			if (BLACKLIST_ZONES.has(video.typeid)) {
-				continue
-			}
-
-			const videoDurationSec = parseDurationString(video.duration)
-			const durationDiff = Math.abs(videoDurationSec - targetDurationSec)
-
-			if (durationDiff > 20) {
-				continue
-			}
-
-			return video
-		}
-
-		return null
+		return selectBestMatchVideo(results, targetSong)
 	}
 }
 

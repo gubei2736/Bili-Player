@@ -41,6 +41,7 @@ import {
 	useSkinStore,
 	useAuthStore,
 	usePlaylistStore,
+	useLocalPlaylistStore,
 	bilibiliApi,
 	type Track,
 	type Artist,
@@ -48,8 +49,10 @@ import {
 import { desktopAudioEngine } from './audio/DesktopAudioEngine'
 import { playTrackWithProxy } from './audio/playTrackHelper'
 import { openDebugLogFile, toggleDevTools } from './utils/debugLogger'
+import { hexToRgbTriple, stripHtmlTags, formatCoverUrl } from './utils/formatters'
+import { useTauriEvent } from './hooks/useTauriEvent'
 import { invoke } from '@tauri-apps/api/core'
-import { emit, listen } from '@tauri-apps/api/event'
+import { emit } from '@tauri-apps/api/event'
 
 const dummyArtist = (id: number, name: string): Artist => ({
 	id,
@@ -58,22 +61,6 @@ const dummyArtist = (id: number, name: string): Artist => ({
 	createdAt: new Date(),
 	updatedAt: new Date(),
 })
-
-function hexToRgbTriple(hex: string): string {
-	let c = hex.replace('#', '')
-	if (c.length === 3) {
-		c = c
-			.split('')
-			.map((x) => x + x)
-			.join('')
-	}
-	const num = parseInt(c, 16)
-	if (Number.isNaN(num)) return '0 174 236'
-	const r = (num >> 16) & 255
-	const g = (num >> 8) & 255
-	const b = num & 255
-	return `${r} ${g} ${b}`
-}
 
 export const App: React.FC = () => {
 	const [loginModalOpen, setLoginModalOpen] = useState(false)
@@ -287,11 +274,41 @@ export const App: React.FC = () => {
 		}
 	}, [currentTrack?.uniqueKey])
 
-	// 1. Initialize DB
+	// 1. Initialize DB, restore wallpaper, authorize persisted local tracks & sync proxy settings
 	useEffect(() => {
 		initDesktopDatabase()
 			.then(() => setDbReady(true))
 			.catch((e) => console.warn('Database initialization note:', e))
+
+		// 将持久化本地音乐路径批量授权给本地流媒体白名单
+		try {
+			const localPaths: string[] = []
+			for (const pl of useLocalPlaylistStore.getState().playlists) {
+				for (const t of pl.tracks) {
+					const lp = (t as any)?.localMetadata?.localPath
+					if (typeof lp === 'string' && lp.trim()) {
+						localPaths.push(lp.trim())
+					}
+				}
+			}
+			if (localPaths.length > 0) {
+				invoke('authorize_local_music_paths', { paths: localPaths }).catch(() => {})
+			}
+		} catch {}
+
+		// 同步用户持久化的网络代理策略到 Rust 客户端
+		try {
+			const savedProxy = localStorage.getItem('bbplayer_network_proxy')
+			if (savedProxy) {
+				const parsed = JSON.parse(savedProxy) as { mode?: string; customUrl?: string }
+				if (parsed.mode) {
+					invoke('set_network_proxy_config', {
+						mode: parsed.mode,
+						customUrl: parsed.customUrl || null,
+					}).catch(() => {})
+				}
+			}
+		} catch {}
 
 		if (!useAuthStore.getState().isLoggedIn) {
 			loginQrService.getOrFetch().catch(() => {})
@@ -344,7 +361,7 @@ export const App: React.FC = () => {
 						return {
 							id: idx + 100,
 							uniqueKey: `bilibili_${item.bvid}_0`,
-							title: item.title.replace(/<[^>]*>?/gm, ''),
+							title: stripHtmlTags(item.title),
 							artist: {
 								id: item.owner?.mid || idx + 100,
 								name: item.owner?.name || '哔哩哔哩音乐人',
@@ -352,7 +369,7 @@ export const App: React.FC = () => {
 								createdAt: new Date(),
 								updatedAt: new Date(),
 							},
-							coverUrl: cover,
+							coverUrl: formatCoverUrl(cover),
 							duration: item.duration || 240,
 							source: 'bilibili',
 							createdAt: new Date(),
@@ -374,7 +391,7 @@ export const App: React.FC = () => {
 							return {
 								id: idx + 100,
 								uniqueKey: `bilibili_${item.bvid}_0`,
-								title: item.title.replace(/<[^>]*>?/gm, ''),
+								title: stripHtmlTags(item.title),
 								artist: {
 									id: item.mid || idx + 100,
 									name: item.author || '哔哩哔哩音乐人',
@@ -382,7 +399,7 @@ export const App: React.FC = () => {
 									createdAt: new Date(),
 									updatedAt: new Date(),
 								},
-								coverUrl: cover,
+								coverUrl: formatCoverUrl(cover),
 								duration: 240,
 								source: 'bilibili',
 								createdAt: new Date(),
@@ -465,84 +482,151 @@ export const App: React.FC = () => {
 		[featuredTracks, setQueue],
 	)
 
-	const lastShortcutTriggerTimeRef = useRef<number>(0)
+	const lastHandledSeqRef = useRef<number>(0)
+	const currentTrackRef = useRef<Track | null>(currentTrack)
+	const activeSplContentRef = useRef<string>(activeSplContent)
+	useEffect(() => {
+		currentTrackRef.current = currentTrack
+		activeSplContentRef.current = activeSplContent
+	}, [currentTrack, activeSplContent])
 
-	const handleGlobalShortcutAction = useCallback((action: string) => {
-		const now = Date.now()
-		if (now - lastShortcutTriggerTimeRef.current < 150) return
-		lastShortcutTriggerTimeRef.current = now
-
-		const queueStore = useQueueStore.getState()
-		const current = queueStore.getCurrentTrack()
-
-		if (action === 'play_pause') {
-			if (desktopAudioEngine.isPlaying()) {
-				desktopAudioEngine.pause()
-			} else {
-				const activeEngineTrack = desktopAudioEngine.getCurrentTrack()
-				if (current && (!activeEngineTrack || !desktopAudioEngine.hasLoadedSource())) {
-					playTrackWithProxy(current).catch(() => {})
-				} else if (!current && queueStore.queue.length > 0) {
-					playTrackWithProxy(queueStore.queue[0]!).catch(() => {})
-				} else {
-					desktopAudioEngine.play().catch(() => {
-						if (current) {
-							playTrackWithProxy(current).catch(() => {})
-						}
-					})
-				}
-			}
-		} else if (action === 'prev_track') {
-			const prevTrack = queueStore.prev(true)
-			if (prevTrack) {
-				playTrackWithProxy(prevTrack).catch(() => {})
-			}
-		} else if (action === 'next_track') {
-			const nextTrack = queueStore.next(true)
-			if (nextTrack) {
-				playTrackWithProxy(nextTrack).catch(() => {})
-			}
-		}
-
-		setTimeout(() => {
-			if (typeof (window as any).__bbplayer_broadcast_state === 'function') {
-				;(window as any).__bbplayer_broadcast_state()
-			}
-		}, 50)
+	const broadcastMiniPlayerState = useCallback(() => {
+		const activeTrack =
+			desktopAudioEngine.getCurrentTrack() || currentTrackRef.current
+		const q = useQueueStore.getState()
+		const miniQueue = q.queue.map((t) => ({
+			uniqueKey: t.uniqueKey,
+			title: t.title,
+			artist: t.artist?.name || '未知歌手',
+			duration: t.duration || 0,
+			coverUrl: t.coverUrl || '',
+		}))
+		emit('mini-player-state-sync', {
+			title: activeTrack?.title || '',
+			artist: activeTrack?.artist?.name || '',
+			coverUrl: activeTrack?.coverUrl || '',
+			currentTime: desktopAudioEngine.getCurrentTime() || 0,
+			duration: desktopAudioEngine.getDuration() || activeTrack?.duration || 0,
+			isPlaying: desktopAudioEngine.isPlaying(),
+			playMode: q.playMode,
+			volume: desktopAudioEngine.getVolume(),
+			isMuted: desktopAudioEngine.isMuted(),
+			queue: miniQueue,
+			currentIndex: q.currentIndex,
+		}).catch(() => {})
 	}, [])
 
-	// 3. Global Shortcuts IPC Event Listener & Eval Hook (Permanent mount)
-	useEffect(() => {
-		;(window as any).__triggerGlobalShortcut = (action: string) => {
-			handleGlobalShortcutAction(action)
-		}
-
-		let unlistenFn: (() => void) | undefined
-		let unlistenNav: (() => void) | undefined
-		listen<string>('global-shortcut-event', (event) => {
-			handleGlobalShortcutAction(event.payload)
-		})
-			.then((fn) => {
-				unlistenFn = fn
-			})
-			.catch(() => {})
-
-		listen<string>('navigate-to-tab', (event) => {
-			if (event.payload) {
-				setActiveTab(event.payload as NavTab)
+	const handleGlobalShortcutAction = useCallback(
+		(action: string, seq?: number) => {
+			if (typeof seq === 'number' && seq > 0) {
+				if (seq <= lastHandledSeqRef.current) return
+				lastHandledSeqRef.current = seq
 			}
-		})
-			.then((fn) => {
-				unlistenNav = fn
-			})
-			.catch(() => {})
 
-		return () => {
-			delete (window as any).__triggerGlobalShortcut
-			if (unlistenFn) unlistenFn()
-			if (unlistenNav) unlistenNav()
+			const queueStore = useQueueStore.getState()
+			const current = queueStore.getCurrentTrack()
+
+			if (action === 'play_pause') {
+				if (desktopAudioEngine.isPlaying()) {
+					desktopAudioEngine.pause()
+				} else {
+					const activeEngineTrack = desktopAudioEngine.getCurrentTrack()
+					if (current && (!activeEngineTrack || !desktopAudioEngine.hasLoadedSource())) {
+						playTrackWithProxy(current).catch(() => {})
+					} else if (!current && queueStore.queue.length > 0) {
+						playTrackWithProxy(queueStore.queue[0]!).catch(() => {})
+					} else {
+						desktopAudioEngine.play().catch(() => {
+							if (current) {
+								playTrackWithProxy(current).catch(() => {})
+							}
+						})
+					}
+				}
+			} else if (action === 'prev_track') {
+				const prevTrack = queueStore.prev(true)
+				if (prevTrack) {
+					playTrackWithProxy(prevTrack).catch(() => {})
+				}
+			} else if (action === 'next_track') {
+				const nextTrack = queueStore.next(true)
+				if (nextTrack) {
+					playTrackWithProxy(nextTrack).catch(() => {})
+				}
+			}
+
+			setTimeout(() => {
+				broadcastMiniPlayerState()
+			}, 50)
+		},
+		[broadcastMiniPlayerState],
+	)
+
+	// 3. 类型安全的 Tauri 全局快捷键与跨窗口控制事件监听（按 seq 幂等去重）
+	useTauriEvent<string | { action: string; seq?: number }>(
+		'global-shortcut-event',
+		(payload) => {
+			if (typeof payload === 'string') {
+				handleGlobalShortcutAction(payload)
+			} else if (payload && typeof payload.action === 'string') {
+				handleGlobalShortcutAction(payload.action, payload.seq)
+			}
+		},
+	)
+
+	useTauriEvent<string>('navigate-to-tab', (tab) => {
+		if (tab) {
+			setActiveTab(tab as NavTab)
 		}
-	}, [handleGlobalShortcutAction])
+	})
+
+	useTauriEvent<{
+		kind: string
+		action?: string | null
+		position?: number | null
+		index?: number | null
+		seq?: number
+	}>('player-control', (payload) => {
+		if (!payload) return
+		if (typeof payload.seq === 'number' && payload.seq > 0) {
+			if (payload.seq <= lastHandledSeqRef.current) return
+			lastHandledSeqRef.current = payload.seq
+		}
+		if (payload.kind === 'action' && payload.action) {
+			handleGlobalShortcutAction(payload.action)
+		} else if (payload.kind === 'seek' && typeof payload.position === 'number' && !Number.isNaN(payload.position)) {
+			desktopAudioEngine.seek(payload.position)
+			desktopAudioEngine.play().catch(() => {})
+			broadcastMiniPlayerState()
+		} else if (payload.kind === 'toggle_mute') {
+			desktopAudioEngine.setMuted(!desktopAudioEngine.isMuted())
+			broadcastMiniPlayerState()
+		} else if (payload.kind === 'toggle_mode') {
+			const q = useQueueStore.getState()
+			const nextMode =
+				q.playMode === 'sequential'
+					? 'repeat_all'
+					: q.playMode === 'repeat_all'
+					? 'repeat_one'
+					: q.playMode === 'repeat_one'
+					? 'shuffle'
+					: 'sequential'
+			q.setPlayMode(nextMode)
+			broadcastMiniPlayerState()
+		} else if (payload.kind === 'play_index' && typeof payload.index === 'number') {
+			const q = useQueueStore.getState()
+			if (payload.index >= 0 && payload.index < q.queue.length) {
+				const track = q.queue[payload.index]
+				if (track) {
+					q.setCurrentIndex(payload.index)
+					playTrackWithProxy(track).catch(() => {})
+					broadcastMiniPlayerState()
+				}
+			}
+		} else if (payload.kind === 'request_sync') {
+			broadcastMiniPlayerState()
+		}
+	})
 
 	// 4. In-App Single-Key & Global Shortcuts Handling
 	useEffect(() => {
@@ -639,15 +723,7 @@ export const App: React.FC = () => {
 		return () => window.removeEventListener('keydown', handleLocalKeyDown)
 	}, [handleGlobalShortcutAction])
 
-	// 5. Throttled IPC Lyrics Synchronization to Desktop Floating Lyrics Window (with Offset applied)
 	// 5. Throttled IPC Lyrics Synchronization to Desktop Floating Lyrics Window (with Offset & Initial Handshake)
-	const currentTrackRef = useRef<Track | null>(currentTrack)
-	const activeSplContentRef = useRef<string>(activeSplContent)
-	useEffect(() => {
-		currentTrackRef.current = currentTrack
-		activeSplContentRef.current = activeSplContent
-	}, [currentTrack, activeSplContent])
-
 	const broadcastFullLyricsState = useCallback(() => {
 		const activeTrack =
 			desktopAudioEngine.getCurrentTrack() || currentTrackRef.current
@@ -685,73 +761,15 @@ export const App: React.FC = () => {
 		}).catch(() => {})
 	}, [])
 
+	useTauriEvent<void>('lyrics-request-initial-sync', () => {
+		broadcastFullLyricsState()
+	})
+
+	useTauriEvent<void>('mini-player-request-sync', () => {
+		broadcastMiniPlayerState()
+	})
+
 	useEffect(() => {
-		const broadcastMiniPlayerState = () => {
-			const activeTrack =
-				desktopAudioEngine.getCurrentTrack() || currentTrackRef.current
-			const q = useQueueStore.getState()
-			const miniQueue = q.queue.map((t) => ({
-				uniqueKey: t.uniqueKey,
-				title: t.title,
-				artist: t.artist?.name || '未知歌手',
-				duration: t.duration || 0,
-				coverUrl: t.coverUrl || '',
-			}))
-			emit('mini-player-state-sync', {
-				title: activeTrack?.title || '',
-				artist: activeTrack?.artist?.name || '',
-				coverUrl: activeTrack?.coverUrl || '',
-				currentTime: desktopAudioEngine.getCurrentTime() || 0,
-				duration: desktopAudioEngine.getDuration() || activeTrack?.duration || 0,
-				isPlaying: desktopAudioEngine.isPlaying(),
-				playMode: q.playMode,
-				volume: desktopAudioEngine.getVolume(),
-				isMuted: desktopAudioEngine.isMuted(),
-				queue: miniQueue,
-				currentIndex: q.currentIndex,
-			}).catch(() => {})
-		}
-
-		;(window as any).__bbplayer_play_index = (index: number) => {
-			const q = useQueueStore.getState()
-			if (typeof index === 'number' && index >= 0 && index < q.queue.length) {
-				const track = q.queue[index]
-				if (track) {
-					q.setCurrentIndex(index)
-					playTrackWithProxy(track).catch(() => {})
-					broadcastMiniPlayerState()
-				}
-			}
-		}
-		;(window as any).__bbplayer_seek = (pos: number) => {
-			if (typeof pos === 'number' && !isNaN(pos)) {
-				desktopAudioEngine.seek(pos)
-				desktopAudioEngine.play().catch(() => {})
-				broadcastMiniPlayerState()
-			}
-		}
-		;(window as any).__bbplayer_toggle_mute = () => {
-			const nextMuted = !desktopAudioEngine.isMuted()
-			desktopAudioEngine.setMuted(nextMuted)
-			broadcastMiniPlayerState()
-		}
-		;(window as any).__bbplayer_toggle_mode = () => {
-			const q = useQueueStore.getState()
-			const nextMode =
-				q.playMode === 'sequential'
-					? 'repeat_all'
-					: q.playMode === 'repeat_all'
-					? 'repeat_one'
-					: q.playMode === 'repeat_one'
-					? 'shuffle'
-					: 'sequential'
-			q.setPlayMode(nextMode)
-			broadcastMiniPlayerState()
-		}
-		;(window as any).__bbplayer_broadcast_state = () => {
-			broadcastMiniPlayerState()
-		}
-
 		let lastSentMs = 0
 		let lastPlayState = false
 		const unsubscribe = desktopAudioEngine.subscribe((event) => {
@@ -794,28 +812,6 @@ export const App: React.FC = () => {
 			}
 		})
 
-		// 当桌面歌词窗口被中途打开或主动请求同步时，立即补发全量状态
-		let unlistenInitSync: (() => void) | undefined
-		listen('lyrics-request-initial-sync', () => {
-			broadcastFullLyricsState()
-		})
-			.then((fn) => {
-				unlistenInitSync = fn
-			})
-			.catch(() => {})
-
-		// 当迷你播放器打开或请求同步时，补发迷你播放器状态
-		let unlistenMiniSync: (() => void) | undefined
-
-		listen('mini-player-request-sync', () => {
-			broadcastMiniPlayerState()
-		})
-			.then((fn) => {
-				unlistenMiniSync = fn
-			})
-			.catch(() => {})
-
-
 		// 当用户在设置抽屉中微调了歌词时间偏移量，立即同步给桌面歌词
 		const handleOffsetImmediate = () => {
 			broadcastFullLyricsState()
@@ -826,20 +822,13 @@ export const App: React.FC = () => {
 		)
 
 		return () => {
-			delete (window as any).__bbplayer_play_index
-			delete (window as any).__bbplayer_seek
-			delete (window as any).__bbplayer_toggle_mute
-			delete (window as any).__bbplayer_toggle_mode
-			delete (window as any).__bbplayer_broadcast_state
 			unsubscribe()
-			if (unlistenInitSync) unlistenInitSync()
-			if (unlistenMiniSync) unlistenMiniSync()
 			window.removeEventListener(
 				'bbplayer:lyric-offset-change',
 				handleOffsetImmediate,
 			)
 		}
-	}, [broadcastFullLyricsState])
+	}, [broadcastFullLyricsState, broadcastMiniPlayerState])
 
 	// Sync Track Info AND SPL Lyrics content to Desktop Floating Lyrics Window
 	useEffect(() => {

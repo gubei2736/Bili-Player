@@ -1,22 +1,210 @@
 use axum::{
     body::Body,
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, response::Builder as ResponseBuilder, HeaderMap, HeaderValue, StatusCode},
     response::Response,
     routing::get,
     Router,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
-use serde::Deserialize;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::net::TcpListener;
-use tower_http::cors::CorsLayer;
 
 pub static PROXY_PORT: AtomicU16 = AtomicU16::new(0);
+static PROXY_TOKEN: OnceLock<String> = OnceLock::new();
+static PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const ALLOWED_ORIGINS: &[&str] = &[
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+];
+
+#[derive(Debug, Serialize, Clone)]
+pub struct StreamProxyInfo {
+    pub port: u16,
+    pub token: String,
+}
+
+fn generate_session_token() -> String {
+    // 利用两个独立 OS CSPRNG RandomState 混合时间熵生成 32 位十六进制随机会话密钥
+    let s1 = RandomState::new();
+    let s2 = RandomState::new();
+    let mut h1 = s1.build_hasher();
+    let mut h2 = s2.build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h1.write_u128(nanos);
+    h2.write_u32(std::process::id());
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn get_or_init_token() -> &'static str {
+    PROXY_TOKEN.get_or_init(generate_session_token).as_str()
+}
+
+fn verify_proxy_token(token: Option<&str>) -> Result<(), (StatusCode, String)> {
+    let expected = get_or_init_token().as_bytes();
+    let provided = token.unwrap_or("").as_bytes();
+    if expected.len() != provided.len() {
+        return Err((StatusCode::FORBIDDEN, "无效的本地流代理鉴权令牌".to_string()));
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(provided.iter()) {
+        diff |= a ^ b;
+    }
+    if diff == 0 {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, "无效的本地流代理鉴权令牌".to_string()))
+    }
+}
+
+pub fn is_valid_bvid(bvid: &str) -> bool {
+    bvid.len() >= 3
+        && bvid.len() <= 24
+        && bvid.starts_with("BV")
+        && bvid.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn is_allowed_bilibili_cdn_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let domain = match parsed.host_str() {
+        Some(host) => {
+            let s = host.to_ascii_lowercase();
+            if s.parse::<std::net::IpAddr>().is_ok()
+                || (s.starts_with('[') && s.ends_with(']'))
+                || s == "localhost"
+            {
+                return false;
+            }
+            s
+        }
+        None => return false,
+    };
+
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        "bilivideo.com",
+        "bilivideo.cn",
+        "hdslb.com",
+        "akamaized.net",
+        "bilibili.com",
+    ];
+    ALLOWED_SUFFIXES
+        .iter()
+        .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{}", suffix)))
+}
+
+fn build_cache_file_path(cache_dir: &std::path::Path, bvid: &str, cid: u64, quality: Option<u32>) -> std::path::PathBuf {
+    match quality {
+        Some(q) if q > 0 => cache_dir.join(format!("{}_{}_{}.m4s", bvid, cid, q)),
+        _ => cache_dir.join(format!("{}_{}.m4s", bvid, cid)),
+    }
+}
+
+fn apply_cors_headers(req_headers: &HeaderMap, mut builder: ResponseBuilder) -> ResponseBuilder {
+    if let Some(origin_val) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if ALLOWED_ORIGINS.contains(&origin_val) {
+            if let Ok(hv) = HeaderValue::from_str(origin_val) {
+                builder = builder
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv)
+                    .header(header::VARY, "Origin")
+                    .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                    .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
+                    .header(
+                        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                        "Content-Length, Content-Range, Accept-Ranges",
+                    );
+            }
+        }
+    }
+    builder
+}
+
+/// 纯函数解析 HTTP Range 请求头，彻底杜绝空文件及越界 Range 引发的整数下溢
+pub fn parse_byte_range(
+    range_header: Option<&str>,
+    total_len: u64,
+) -> Result<(u64, u64, StatusCode), StatusCode> {
+    if total_len == 0 {
+        return if range_header.is_some() {
+            Err(StatusCode::RANGE_NOT_SATISFIABLE)
+        } else {
+            Ok((0, 0, StatusCode::OK))
+        };
+    }
+
+    let last_byte = total_len - 1;
+    let Some(raw) = range_header else {
+        return Ok((0, last_byte, StatusCode::OK));
+    };
+
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return Ok((0, last_byte, StatusCode::OK));
+    };
+
+    // 仅处理单一段 Range
+    let first_range = spec.split(',').next().unwrap_or("").trim();
+    let Some((start_str, end_str)) = first_range.split_once('-') else {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    };
+
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        // 后缀分片: bytes=-<suffix_len>
+        let suffix_len = end_str
+            .parse::<u64>()
+            .map_err(|_| StatusCode::RANGE_NOT_SATISFIABLE)?;
+        if suffix_len == 0 {
+            return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+        }
+        let s = total_len.saturating_sub(suffix_len);
+        return Ok((s, last_byte, StatusCode::PARTIAL_CONTENT));
+    }
+
+    let s = start_str
+        .parse::<u64>()
+        .map_err(|_| StatusCode::RANGE_NOT_SATISFIABLE)?;
+    if s >= total_len {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
+    let e = if end_str.is_empty() {
+        last_byte
+    } else {
+        let parsed_end = end_str
+            .parse::<u64>()
+            .map_err(|_| StatusCode::RANGE_NOT_SATISFIABLE)?;
+        parsed_end.min(last_byte)
+    };
+
+    if s > e {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
+    Ok((s, e, StatusCode::PARTIAL_CONTENT))
+}
 
 #[tauri::command]
 pub fn get_stream_proxy_port() -> u16 {
@@ -24,18 +212,30 @@ pub fn get_stream_proxy_port() -> u16 {
 }
 
 #[tauri::command]
+pub fn get_stream_proxy_info() -> StreamProxyInfo {
+    StreamProxyInfo {
+        port: PROXY_PORT.load(Ordering::Relaxed),
+        token: get_or_init_token().to_string(),
+    }
+}
+
+#[tauri::command]
 pub async fn get_cached_track_path(
     app: tauri::AppHandle,
     bvid: String,
     cid: u64,
+    quality: Option<u32>,
 ) -> Result<Option<String>, String> {
+    if !is_valid_bvid(&bvid) {
+        return Err("非法的 BV 号标识".to_string());
+    }
     use tauri::Manager;
     let cache_dir = app
         .path()
         .app_cache_dir()
         .map_err(|e| e.to_string())?
         .join("audio_cache");
-    let path = cache_dir.join(format!("{}_{}.m4s", bvid, cid));
+    let path = build_cache_file_path(&cache_dir, &bvid, cid, quality);
     if path.exists() && fs::metadata(&path).await.map(|m| m.len() > 0).unwrap_or(false) {
         Ok(Some(path.to_string_lossy().to_string()))
     } else {
@@ -46,7 +246,7 @@ pub async fn get_cached_track_path(
 #[derive(Clone)]
 pub struct ProxyState {
     direct_client: Client,
-    proxy_client: Option<Client>,
+    system_client: Client,
     pub cache_dir: std::path::PathBuf,
 }
 
@@ -55,11 +255,13 @@ pub struct ProxyParams {
     pub url: String,
     pub bvid: Option<String>,
     pub cid: Option<u64>,
+    pub quality: Option<u32>,
+    pub token: Option<String>,
 }
 
 async fn serve_cached_file(
     file_path: std::path::PathBuf,
-    range_header: Option<&axum::http::HeaderValue>,
+    req_headers: &HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
     crate::window_ext::write_log_line(&format!("[StreamProxy Cache] Serving from disk: {:?}", file_path));
     let mut file = File::open(&file_path)
@@ -71,34 +273,22 @@ async fn serve_cached_file(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .len();
 
-    let (start, end, status) = if let Some(range_val) = range_header {
-        if let Ok(range_str) = range_val.to_str() {
-            if let Some(spec) = range_str.strip_prefix("bytes=") {
-                let parts: Vec<&str> = spec.split('-').collect();
-                let s = parts[0].parse::<u64>().unwrap_or(0);
-                let e = if parts.len() > 1 && !parts[1].is_empty() {
-                    parts[1].parse::<u64>().unwrap_or(total_len - 1)
-                } else {
-                    total_len - 1
-                };
-                (s, e.min(total_len - 1), StatusCode::PARTIAL_CONTENT)
-            } else {
-                (0, total_len - 1, StatusCode::OK)
-            }
-        } else {
-            (0, total_len - 1, StatusCode::OK)
+    let range_str = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (start, end, status) = match parse_byte_range(range_str, total_len) {
+        Ok(res) => res,
+        Err(StatusCode::RANGE_NOT_SATISFIABLE) => {
+            let builder = apply_cors_headers(
+                req_headers,
+                Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", total_len)),
+            );
+            return builder
+                .body(Body::empty())
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
         }
-    } else {
-        (0, total_len - 1, StatusCode::OK)
+        Err(code) => return Err((code, "请求分片范围无效".to_string())),
     };
-
-    let content_len = end - start + 1;
-    file.seek(SeekFrom::Start(start))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let stream = tokio_util::io::ReaderStream::new(file.take(content_len));
-    let body = Body::from_stream(stream);
 
     let mime_type = match file_path
         .extension()
@@ -114,16 +304,40 @@ async fn serve_cached_file(
         _ => "audio/mp4",
     };
 
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, mime_type)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
-        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
-        .header("Access-Control-Allow-Private-Network", "true")
-        .header(header::CONTENT_LENGTH, content_len.to_string());
+    if total_len == 0 {
+        let builder = apply_cors_headers(
+            req_headers,
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, "0"),
+        );
+        return builder
+            .body(Body::empty())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+
+    let content_len = end
+        .checked_sub(start)
+        .and_then(|v| v.checked_add(1))
+        .ok_or((StatusCode::RANGE_NOT_SATISFIABLE, "分片计算溢出".to_string()))?;
+
+    file.seek(SeekFrom::Start(start))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let stream = tokio_util::io::ReaderStream::new(file.take(content_len));
+    let body = Body::from_stream(stream);
+
+    let mut builder = apply_cors_headers(
+        req_headers,
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, mime_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, content_len.to_string()),
+    );
 
     if status == StatusCode::PARTIAL_CONTENT {
         builder = builder.header(
@@ -140,17 +354,20 @@ async fn serve_cached_file(
 #[derive(Deserialize)]
 pub struct LocalFileParams {
     pub path: String,
+    pub token: Option<String>,
 }
 
 async fn local_file_handler(
     headers: HeaderMap,
     Query(params): Query<LocalFileParams>,
 ) -> Result<Response, (StatusCode, String)> {
-    let p = std::path::PathBuf::from(&params.path);
-    if !p.exists() || !p.is_file() {
-        return Err((StatusCode::NOT_FOUND, "本地音频文件不存在".to_string()));
-    }
-    serve_cached_file(p, headers.get(header::RANGE)).await
+    verify_proxy_token(params.token.as_deref())?;
+
+    let raw_path = std::path::PathBuf::from(&params.path);
+    let Some(authorized_path) = crate::local_scanner::is_path_authorized_audio(&raw_path) else {
+        return Err((StatusCode::FORBIDDEN, "未授权或非受支持的本地音频路径".to_string()));
+    };
+    serve_cached_file(authorized_path, &headers).await
 }
 
 async fn proxy_handler(
@@ -158,19 +375,32 @@ async fn proxy_handler(
     headers: HeaderMap,
     Query(params): Query<ProxyParams>,
 ) -> Result<Response, (StatusCode, String)> {
+    verify_proxy_token(params.token.as_deref())?;
+
+    if !is_allowed_bilibili_cdn_url(&params.url) {
+        return Err((StatusCode::BAD_REQUEST, "仅允许代理合法的 B 站音频 CDN 地址".to_string()));
+    }
+
+    if let Some(ref bvid) = params.bvid {
+        if !is_valid_bvid(bvid) {
+            return Err((StatusCode::BAD_REQUEST, "非法的 BV 号参数".to_string()));
+        }
+    }
+
     crate::window_ext::write_log_line(&format!(
-        "[StreamProxy] >>> GET /proxy | bvid={:?}, cid={:?}, Range={:?}",
+        "[StreamProxy] >>> GET /proxy | bvid={:?}, cid={:?}, quality={:?}, Range={:?}",
         params.bvid,
         params.cid,
+        params.quality,
         headers.get(header::RANGE).and_then(|v| v.to_str().ok())
     ));
 
     let cache_dir = state.cache_dir.join("audio_cache");
     let target_cache_file = if let Some(ref bvid) = params.bvid {
         let cid_val = params.cid.unwrap_or(0);
-        let path = cache_dir.join(format!("{}_{}.m4s", bvid, cid_val));
+        let path = build_cache_file_path(&cache_dir, bvid, cid_val, params.quality);
         if path.exists() && fs::metadata(&path).await.map(|m| m.len() > 0).unwrap_or(false) {
-            return serve_cached_file(path, headers.get(header::RANGE)).await;
+            return serve_cached_file(path, &headers).await;
         }
         Some(path)
     } else {
@@ -191,6 +421,9 @@ async fn proxy_handler(
         req.send()
     };
 
+    let custom_proxy_client = crate::http_client::build_custom_proxy_client_for_stream();
+    let fallback_client = custom_proxy_client.as_ref().unwrap_or(&state.system_client);
+
     let upstream = match send_upstream(&state.direct_client).await {
         Ok(res) if res.status().is_success() || res.status().as_u16() == 206 => res,
         Ok(res) => {
@@ -198,14 +431,9 @@ async fn proxy_handler(
                 "[StreamProxy WARNING] Direct request returned status {}. Checking proxy fallback...",
                 res.status()
             ));
-            if let Some(ref p_client) = state.proxy_client {
-                if let Ok(p_res) = send_upstream(p_client).await {
-                    if p_res.status().is_success() || p_res.status().as_u16() == 206 {
-                        crate::window_ext::write_log_line("[StreamProxy] Proxy fallback succeeded!");
-                        p_res
-                    } else {
-                        res
-                    }
+            if let Ok(p_res) = send_upstream(fallback_client).await {
+                if p_res.status().is_success() || p_res.status().as_u16() == 206 {
+                    p_res
                 } else {
                     res
                 }
@@ -218,45 +446,40 @@ async fn proxy_handler(
                 "[StreamProxy ERROR] Direct upstream request failed: {}. Trying proxy fallback...",
                 e
             ));
-            if let Some(ref p_client) = state.proxy_client {
-                match send_upstream(p_client).await {
-                    Ok(p_res) => {
-                        crate::window_ext::write_log_line("[StreamProxy] Proxy fallback request succeeded!");
-                        p_res
-                    }
-                    Err(p_err) => {
-                        crate::window_ext::write_log_line(&format!(
-                            "[StreamProxy ERROR] Proxy fallback also failed: {}",
-                            p_err
-                        ));
-                        return Err((StatusCode::BAD_GATEWAY, format!("All upstream attempts failed: direct={}, proxy={}", e, p_err)));
-                    }
+            match send_upstream(fallback_client).await {
+                Ok(p_res) => p_res,
+                Err(p_err) => {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        format!("All upstream attempts failed: direct={}, proxy={}", e, p_err),
+                    ));
                 }
-            } else {
-                return Err((StatusCode::BAD_GATEWAY, e.to_string()));
             }
         }
     };
 
-    let status = StatusCode::from_u16(upstream.status().as_u16())
-        .unwrap_or(StatusCode::OK);
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
 
-    crate::window_ext::write_log_line(&format!(
-        "[StreamProxy] <<< Upstream responded: HTTP {} | Content-Length: {:?} | Content-Type: {:?}",
-        status,
-        upstream.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
-        upstream.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-    ));
+    // 识别上游实际 MIME，ISO BMFF 媒体分段（含 30251 FLAC-in-fMP4）统一使用 audio/mp4 以确保 Chromium 解复用器正常解析
+    let upstream_ct = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let final_ct = if upstream_ct.starts_with("audio/") && upstream_ct != "audio/flac" {
+        upstream_ct.as_str()
+    } else {
+        "audio/mp4"
+    };
 
-    let mut response_builder = Response::builder()
-        .status(status)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
-        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
-        .header("Access-Control-Allow-Private-Network", "true")
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_TYPE, "audio/mp4");
+    let mut response_builder = apply_cors_headers(
+        &headers,
+        Response::builder()
+            .status(status)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_TYPE, final_ct),
+    );
 
     if let Some(cr) = upstream.headers().get(header::CONTENT_RANGE) {
         response_builder = response_builder.header(header::CONTENT_RANGE, cr);
@@ -266,12 +489,13 @@ async fn proxy_handler(
         response_builder = response_builder.header(header::CONTENT_LENGTH, cl);
     }
 
-    // Stream and optionally cache to disk if this is a full stream request
+    // 非 Range 整段响应时异步边播边存，使用唯一序列号临时文件避免并发写入冲突
     let is_range = headers.contains_key(header::RANGE);
     if !is_range && target_cache_file.is_some() {
         let cache_path = target_cache_file.unwrap();
         let _ = fs::create_dir_all(&cache_dir).await;
-        let part_path = cache_path.with_extension("m4s.part");
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let part_path = cache_path.with_extension(format!("m4s.{}.part", seq));
 
         let mut upstream_stream = upstream.bytes_stream();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
@@ -283,10 +507,12 @@ async fn proxy_handler(
                 match chunk_res {
                     Ok(bytes) => {
                         if let Some(ref mut f) = file_opt {
-                            let _ = f.write_all(&bytes).await;
+                            if f.write_all(&bytes).await.is_err() {
+                                file_opt = None;
+                                let _ = fs::remove_file(&part_path).await;
+                            }
                         }
                         if tx.send(Ok(bytes)).await.is_err() {
-                            // Downstream receiver disconnected early
                             aborted = true;
                             break;
                         }
@@ -312,6 +538,8 @@ async fn proxy_handler(
                 } else {
                     let _ = fs::remove_file(&part_path).await;
                 }
+            } else {
+                let _ = fs::remove_file(&part_path).await;
             }
         });
 
@@ -329,64 +557,52 @@ async fn proxy_handler(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-async fn options_handler() -> Response {
-    crate::window_ext::write_log_line("[StreamProxy] >>> OPTIONS /proxy (PNA preflight request received)");
-    Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
-        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "*")
-        .header("Access-Control-Allow-Private-Network", "true")
+async fn options_handler(headers: HeaderMap) -> Response {
+    apply_cors_headers(&headers, Response::builder().status(StatusCode::NO_CONTENT))
         .body(Body::empty())
         .unwrap()
+}
+
+fn cdn_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.stop()
+        } else if is_allowed_bilibili_cdn_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 /// Spawns the local Axum proxy server on loopback, binding to an ephemeral port.
 pub async fn start_proxy_server(
     cache_dir: std::path::PathBuf,
 ) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
+    let _ = get_or_init_token();
+
     let direct_client = Client::builder()
         .no_proxy()
+        .redirect(cdn_redirect_policy())
         .connect_timeout(std::time::Duration::from_secs(6))
         .build()
         .unwrap_or_else(|_| Client::new());
 
-    let is_7879_active = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], 7879)),
-        std::time::Duration::from_millis(50),
-    )
-    .is_ok();
-
-    let proxy_client = if is_7879_active {
-        if let Ok(proxy) = reqwest::Proxy::all("http://127.0.0.1:7879") {
-            Client::builder()
-                .proxy(proxy)
-                .connect_timeout(std::time::Duration::from_secs(6))
-                .build()
-                .ok()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    crate::window_ext::write_log_line(&format!(
-        "[StreamProxy] Initializing Axum proxy. Direct client ready, 7879 proxy available: {}",
-        proxy_client.is_some()
-    ));
+    let system_client = Client::builder()
+        .redirect(cdn_redirect_policy())
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .build()
+        .unwrap_or_else(|_| Client::new());
 
     let state = Arc::new(ProxyState {
         direct_client,
-        proxy_client,
+        system_client,
         cache_dir,
     });
 
     let app = Router::new()
         .route("/proxy", get(proxy_handler).options(options_handler))
         .route("/local_file", get(local_file_handler).options(options_handler))
-        .layer(CorsLayer::permissive())
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -405,4 +621,71 @@ pub async fn start_proxy_server(
     });
 
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_byte_range_boundaries() {
+        // 0 字节文件边界
+        assert_eq!(parse_byte_range(None, 0), Ok((0, 0, StatusCode::OK)));
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-10"), 0),
+            Err(StatusCode::RANGE_NOT_SATISFIABLE)
+        );
+
+        // 正常全量与分片
+        assert_eq!(parse_byte_range(None, 500), Ok((0, 499, StatusCode::OK)));
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-99"), 500),
+            Ok((0, 99, StatusCode::PARTIAL_CONTENT))
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=400-"), 500),
+            Ok((400, 499, StatusCode::PARTIAL_CONTENT))
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=-100"), 500),
+            Ok((400, 499, StatusCode::PARTIAL_CONTENT))
+        );
+
+        // 越界 Range 必须返回 416，不允许整数下溢
+        assert_eq!(
+            parse_byte_range(Some("bytes=500-"), 500),
+            Err(StatusCode::RANGE_NOT_SATISFIABLE)
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=1000-2000"), 500),
+            Err(StatusCode::RANGE_NOT_SATISFIABLE)
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=300-100"), 500),
+            Err(StatusCode::RANGE_NOT_SATISFIABLE)
+        );
+    }
+
+    #[test]
+    fn test_is_valid_bvid() {
+        assert!(is_valid_bvid("BV1xx411c7mD"));
+        assert!(!is_valid_bvid(""));
+        assert!(!is_valid_bvid("..\\..\\secret"));
+        assert!(!is_valid_bvid("BV123/../../evil"));
+        assert!(!is_valid_bvid("av123456"));
+    }
+
+    #[test]
+    fn test_is_allowed_bilibili_cdn_url() {
+        assert!(is_allowed_bilibili_cdn_url("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/test.m4s"));
+        assert!(is_allowed_bilibili_cdn_url("https://xy123.mcdn.bilivideo.cn:4483/v1/resource/test.m4s"));
+        assert!(is_allowed_bilibili_cdn_url("https://i0.hdslb.com/bfs/audio/test.m4a"));
+
+        assert!(!is_allowed_bilibili_cdn_url("http://127.0.0.1:8080/secret"));
+        assert!(!is_allowed_bilibili_cdn_url("http://192.168.1.1/admin"));
+        assert!(!is_allowed_bilibili_cdn_url("http://localhost:3000/test"));
+        assert!(!is_allowed_bilibili_cdn_url("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_bilibili_cdn_url("https://evilbilivideo.com/fake.m4s"));
+        assert!(!is_allowed_bilibili_cdn_url("https://user@upos-sz-mirrorcos.bilivideo.com/test.m4s"));
+    }
 }
