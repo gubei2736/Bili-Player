@@ -114,6 +114,7 @@ pub fn build_custom_proxy_client_for_stream() -> Option<reqwest::Client> {
                 if let Ok(proxy) = reqwest::Proxy::all(trimmed) {
                     return reqwest::Client::builder()
                         .proxy(proxy)
+                        .redirect(crate::stream_proxy::cdn_redirect_policy())
                         .connect_timeout(Duration::from_secs(6))
                         .build()
                         .ok();

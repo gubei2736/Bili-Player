@@ -148,6 +148,7 @@ pub async fn export_track_audio(
         }
 
         let client = reqwest::Client::builder()
+            .redirect(crate::stream_proxy::cdn_redirect_policy())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(300))
             .user_agent(

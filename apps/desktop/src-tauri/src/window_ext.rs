@@ -181,7 +181,7 @@ fn get_or_create_mini_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 
 /// Tauri Command: Toggle lyrics window mouse penetration lock
 #[tauri::command]
-pub fn toggle_lyrics_lock(app: AppHandle) -> Result<bool, String> {
+pub async fn toggle_lyrics_lock(app: AppHandle) -> Result<bool, String> {
     let new_state = !crate::shortcuts::LYRICS_IGNORE_CURSOR.load(Ordering::SeqCst);
     crate::shortcuts::LYRICS_IGNORE_CURSOR.store(new_state, Ordering::SeqCst);
     let lyrics_win = get_or_create_lyrics_window(&app)?;
@@ -199,7 +199,7 @@ pub fn toggle_lyrics_lock(app: AppHandle) -> Result<bool, String> {
 
 /// Tauri Command: Show or hide lyrics window without stealing OS focus from fullscreen games/apps
 #[tauri::command]
-pub fn toggle_lyrics_window(app: AppHandle) -> Result<bool, String> {
+pub async fn toggle_lyrics_window(app: AppHandle) -> Result<bool, String> {
     let lyrics_win = get_or_create_lyrics_window(&app)?;
     let is_visible = lyrics_win.is_visible().map_err(|e| e.to_string())?;
     if is_visible {
@@ -352,7 +352,7 @@ fn emit_player_control(app: &AppHandle, payload: PlayerControlPayload) {
 
 /// Tauri Command: Toggle Mini Player mode (hide main, show mini or vice versa)
 #[tauri::command]
-pub fn toggle_mini_player(app: AppHandle) -> Result<bool, String> {
+pub async fn toggle_mini_player(app: AppHandle) -> Result<bool, String> {
     let main_win = app
         .get_webview_window("main")
         .ok_or_else(|| "Main window not found".to_string())?;

@@ -47,7 +47,7 @@ const FONT_SIZE_STORAGE_KEY = 'bbplayer_desktop_lyrics_fontsize'
 export const DesktopLyricsApp: React.FC = () => {
 	const [isLocked, setIsLocked] = useState(false)
 	const [showLockToast, setShowLockToast] = useState(false)
-	const [isLyricsVisible, setIsLyricsVisible] = useState(false)
+	const [isLyricsVisible, setIsLyricsVisible] = useState<boolean>(() => !document.hidden)
 	const [isPlaying, setIsPlaying] = useState(false)
 	const [displayTimeMs, setDisplayTimeMs] = useState(0)
 	const [title, setTitle] = useState('Bili Player 桌面歌词')
@@ -146,6 +146,13 @@ export const DesktopLyricsApp: React.FC = () => {
 				if (e.detail.roma) setRomaColor(e.detail.roma)
 			}
 		}
+		const handleDocVisibility = () => {
+			setIsLyricsVisible(!document.hidden)
+		}
+		if (!document.hidden) {
+			setIsLyricsVisible(true)
+		}
+		document.addEventListener('visibilitychange', handleDocVisibility)
 		window.addEventListener('bbplayer:desktop-lyrics-color-change', handleLocalColorChange)
 		window.addEventListener('bbplayer:lyric-colors-change', handleAllColorsChange)
 
@@ -159,6 +166,7 @@ export const DesktopLyricsApp: React.FC = () => {
 		emit('lyrics-request-initial-sync').catch(() => {})
 
 		return () => {
+			document.removeEventListener('visibilitychange', handleDocVisibility)
 			window.removeEventListener('bbplayer:desktop-lyrics-color-change', handleLocalColorChange)
 			window.removeEventListener('bbplayer:lyric-colors-change', handleAllColorsChange)
 		}

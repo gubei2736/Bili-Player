@@ -253,19 +253,20 @@ pub fn handle_shortcut_event(app: &AppHandle, shortcut: &Shortcut, state: Shortc
 
     eprintln!("[BBPlayer Shortcuts] Dispatching action: {}", action_id);
 
-    // 3. 原生窗口层动作直接由 Rust 执行，零延迟且不受 WebView 休眠影响
+    // 3. 原生窗口层动作通过异步任务调度执行，避免在主线程消息回调内同步建窗导致 WebView2 死锁
     match action_id.as_str() {
         "toggle_penetration" => {
-            let new_state = !LYRICS_IGNORE_CURSOR.load(Ordering::SeqCst);
-            LYRICS_IGNORE_CURSOR.store(new_state, Ordering::SeqCst);
-            if let Some(lyrics_win) = app.get_webview_window("lyrics") {
-                let _ = lyrics_win.set_ignore_cursor_events(new_state);
-            }
-            let _ = app.emit("lyrics-lock-change", new_state);
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::window_ext::toggle_lyrics_lock(app_clone).await;
+            });
             return;
         }
         "toggle_lyrics" => {
-            let _ = crate::window_ext::toggle_lyrics_window(app.clone());
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::window_ext::toggle_lyrics_window(app_clone).await;
+            });
             return;
         }
         _ => {}

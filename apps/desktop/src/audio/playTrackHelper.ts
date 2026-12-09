@@ -45,12 +45,14 @@ function buildStreamProxyUrl(
 	bvid: string,
 	cid: number,
 ): string {
-	const backupUrl = streamData.backupUrls?.find(
+	const validBackups = (streamData.backupUrls ?? []).filter(
 		(u) => typeof u === 'string' && u.length > 0,
 	)
+	const backupUrl = validBackups[0]
+	const backupUrl2 = validBackups[1]
 	return `http://127.0.0.1:${proxy.port}/proxy?url=${encodeURIComponent(
 		streamData.url,
-	)}${backupUrl ? `&backup_url=${encodeURIComponent(backupUrl)}` : ''}&bvid=${bvid}&cid=${cid}&quality=${streamData.quality || 0}&token=${encodeURIComponent(proxy.token)}`
+	)}${backupUrl ? `&backup_url=${encodeURIComponent(backupUrl)}` : ''}${backupUrl2 ? `&backup_url_2=${encodeURIComponent(backupUrl2)}` : ''}&bvid=${bvid}&cid=${cid}&quality=${streamData.quality || 0}&token=${encodeURIComponent(proxy.token)}`
 }
 
 /**
@@ -547,6 +549,8 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 			}
 
 			biliTrack.bilibiliMetadata.bilibiliStreamUrl = streamData
+			desktopAudioEngine.setActiveTrack(biliTrack)
+			syncTrackToQueueStore(biliTrack, originalKey)
 
 			// 3. Query local stream proxy port & session token from Tauri backend
 			const proxy = await getProxyInfo()

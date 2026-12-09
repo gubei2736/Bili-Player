@@ -117,6 +117,81 @@ pub fn is_allowed_bilibili_cdn_url(raw_url: &str) -> bool {
         .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{}", suffix)))
 }
 
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+            {
+                return false;
+            }
+            let octets = v4.octets();
+            // 拦截 0.0.0.0/8 ("this" network)、100.64.0.0/10 (CGNAT)、198.18.0.0/15 (基准测试) 及保留网段 >= 240
+            if octets[0] == 0
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                || octets[0] >= 240
+            {
+                return false;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            // 拦截唯一本地地址 fc00::/7 与链路本地 fe80::/10
+            if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// 校验 B 站官方 CDN 302 重定向目标：放行安全公网边缘节点，严禁跳转内网/回环/CGNAT 及本地域名（防 SSRF）
+pub fn is_safe_public_cdn_redirect_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host_trimmed = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = host_trimmed.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    let domain = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() || domain == "localhost" || !domain.contains('.') {
+        return false;
+    }
+    const INTERNAL_SUFFIXES: &[&str] = &[
+        ".localhost",
+        ".local",
+        ".internal",
+        ".lan",
+        ".home.arpa",
+        ".arpa",
+    ];
+    !INTERNAL_SUFFIXES
+        .iter()
+        .any(|suffix| domain.ends_with(suffix))
+}
+
 fn build_cache_file_path(cache_dir: &std::path::Path, bvid: &str, cid: u64, quality: Option<u32>) -> std::path::PathBuf {
     match quality {
         Some(q) if q > 0 => cache_dir.join(format!("{}_{}_{}.m4s", bvid, cid, q)),
@@ -340,6 +415,7 @@ pub struct ProxyState {
 pub struct ProxyParams {
     pub url: String,
     pub backup_url: Option<String>,
+    pub backup_url_2: Option<String>,
     pub bvid: Option<String>,
     pub cid: Option<u64>,
     pub quality: Option<u32>,
@@ -465,7 +541,11 @@ async fn proxy_handler(
     verify_proxy_token(params.token.as_deref())?;
 
     let mut candidate_urls: Vec<String> = Vec::new();
-    for raw_opt in [Some(params.url.as_str()), params.backup_url.as_deref()] {
+    for raw_opt in [
+        Some(params.url.as_str()),
+        params.backup_url.as_deref(),
+        params.backup_url_2.as_deref(),
+    ] {
         if let Some(raw) = raw_opt {
             let trimmed = raw.trim();
             if !trimmed.is_empty()
@@ -592,7 +672,13 @@ async fn proxy_handler(
     }
 
     let upstream = match chosen_upstream {
-        Some(res) => res,
+        Some(res) if !res.status().is_redirection() => res,
+        Some(res) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Upstream CDN returned unhandled redirect status: {}", res.status()),
+            ));
+        }
         None => {
             return Err((
                 StatusCode::BAD_GATEWAY,
@@ -717,14 +803,14 @@ async fn options_handler(headers: HeaderMap) -> Response {
         .unwrap()
 }
 
-fn cdn_redirect_policy() -> reqwest::redirect::Policy {
+pub fn cdn_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
-            attempt.stop()
-        } else if is_allowed_bilibili_cdn_url(attempt.url().as_str()) {
+            attempt.error("CDN 重定向次数超过上限")
+        } else if is_safe_public_cdn_redirect_url(attempt.url()) {
             attempt.follow()
         } else {
-            attempt.stop()
+            attempt.error("已拦截指向非公网目标的异常重定向")
         }
     })
 }
@@ -891,5 +977,31 @@ mod tests {
         assert!(new_file.exists(), "最新的缓存文件应保留");
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_is_safe_public_cdn_redirect_url() {
+        let check = |raw: &str| {
+            let parsed = reqwest::Url::parse(raw).expect("测试 URL 应可解析");
+            is_safe_public_cdn_redirect_url(&parsed)
+        };
+
+        assert!(check("https://zz12.yirujs.com/upgcxcode/test.m4s"));
+        assert!(check("https://upos-sz-mirrorhw.bilivideo.com/test.m4s"));
+        assert!(check("https://119.167.255.10/test.m4s"));
+
+        assert!(!check("http://127.0.0.1:8080/a"));
+        assert!(!check("http://10.0.0.1/a"));
+        assert!(!check("http://192.168.1.1/a"));
+        assert!(!check("http://172.16.0.1/a"));
+        assert!(!check("http://169.254.169.254/latest/meta-data"));
+        assert!(!check("http://100.64.0.1/a"));
+        assert!(!check("http://[::1]/a"));
+        assert!(!check("http://[::ffff:127.0.0.1]/a"));
+        assert!(!check("http://localhost/a"));
+        assert!(!check("http://fileserver.local/a"));
+        assert!(!check("http://intranet/a"));
+        assert!(!check("ftp://zz12.yirujs.com/test.m4s"));
+        assert!(!check("https://user@zz12.yirujs.com/test.m4s"));
     }
 }
