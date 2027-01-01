@@ -5,7 +5,7 @@ export const GITHUB_REPO_OWNER = 'gubei2736'
 export const GITHUB_REPO_NAME = 'Bili-Player'
 export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases`
 const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`
-const FALLBACK_APP_VERSION = '1.1.6'
+const FALLBACK_APP_VERSION = '1.1.7'
 const UPDATE_CHECK_CACHE_KEY = 'bbplayer_last_update_check'
 const UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000 // 6 小时低频静默检查缓存
 

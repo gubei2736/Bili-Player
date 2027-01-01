@@ -71,7 +71,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 	const [ffmpegError, setFfmpegError] = React.useState<string | null>(null)
 
 	// GitHub Release 更新检测状态
-	const [appVersion, setAppVersion] = React.useState<string>('1.1.6')
+	const [appVersion, setAppVersion] = React.useState<string>('1.1.7')
 	const [updateInfo, setUpdateInfo] = React.useState<ReleaseUpdateInfo | null>(() =>
 		getCachedUpdateInfo(),
 	)
