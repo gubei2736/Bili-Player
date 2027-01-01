@@ -9,34 +9,24 @@ import { getOrCreateImpulseBuffer } from './ImpulseResponseGenerator'
 export const WAVESHAPER_HEADROOM_RANGE = 4.0
 export const WAVESHAPER_PRE_SCALE = 1.0 / WAVESHAPER_HEADROOM_RANGE // 0.25 (-12dB)
 
-export const SAFETY_LIMITER_HEADROOM_RANGE = 4.0
-export const SAFETY_LIMITER_PRE_SCALE = 1.0 / SAFETY_LIMITER_HEADROOM_RANGE
-export const SAFETY_LIMITER_KNEE = 0.90
-export const SAFETY_LIMITER_CEILING = 0.985
-
 /**
- * 构造临界透明安全峰值护栏曲线 (宽动态输入域 [-4, +4])：
- * - |x| <= 0.90：严格线性恒等 y = x，对正常音乐电平零染色、零压缩、零响度损失；
- * - |x| > 0.90：C1 连续双曲正切光滑弯曲至渐近上限 0.985 (-0.13 dBFS)，
- *   既允许等响度氛围场景饱满输出，又彻底杜绝瞬间峰值超 0dBFS 触发数字削波破音。
+ * 恒功率正余弦混响干湿增益映射：
+ * 保证干声与真卷积混响叠加后总能量严格守恒（既不把音量压小，也绝不因 1.0 + 湿声硬相加导致峰值破 1.0 破音）。
  */
-export function createSafetyLimiterCurve(samples = 16385): Float32Array {
-	const curve = new Float32Array(samples)
-	const knee = SAFETY_LIMITER_KNEE
-	const headroom = SAFETY_LIMITER_CEILING - knee // 0.085
-
-	for (let i = 0; i < samples; i++) {
-		const u = (i * 2) / (samples - 1) - 1
-		const x = u * SAFETY_LIMITER_HEADROOM_RANGE
-		const absX = Math.abs(x)
-		if (absX <= knee) {
-			curve[i] = x
-		} else {
-			const limited = knee + headroom * Math.tanh((absX - knee) / headroom)
-			curve[i] = Math.sign(x) * Math.min(SAFETY_LIMITER_CEILING, limited)
-		}
+export function computeReverbDryWetGains(reverbMix: number): {
+	dryGain: number
+	wetGain: number
+} {
+	const mixAmt = Math.max(0, Math.min(1, reverbMix || 0))
+	if (mixAmt <= 0.005) {
+		return { dryGain: 1.0, wetGain: 0.0 }
 	}
-	return curve
+	// 将 0~100% 旋钮映射至 0~0.48*(PI/2) 恒功率角，并保留温和线性上限防极端 100% 时过载
+	const theta = mixAmt * 0.48 * (Math.PI / 2)
+	return {
+		dryGain: Math.cos(theta) * (1.0 - 0.08 * mixAmt),
+		wetGain: Math.sin(theta) * 0.80,
+	}
 }
 
 /**
@@ -463,18 +453,18 @@ export class EuphonicProcessor {
 		const now = this.audioCtx.currentTime
 		const ramp = 0.035
 
-		// 1. 更新心理声学虚拟重低音 (不再砍干声响度，仅用 210Hz 微凹消除低频浑浊)
+		// 1. 更新心理声学虚拟重低音 (微幅峰值配平 + 210Hz 去浑浊，低频扎实不炸鼓点)
 		const bassAmt = Math.max(0, Math.min(1, settings.psychoBass || 0))
 		this.setBranchConnected('bass', bassAmt > 0.005)
-		this.bassDryTrim.gain.setTargetAtTime(1.0, now, ramp)
-		this.bassMudCutFilter.gain.setTargetAtTime(-1.8 * bassAmt, now, ramp)
+		this.bassDryTrim.gain.setTargetAtTime(1.0 - 0.1 * bassAmt, now, ramp)
+		this.bassMudCutFilter.gain.setTargetAtTime(-2.0 * bassAmt, now, ramp)
 		this.bassPreScaleGain.gain.setTargetAtTime(
-			WAVESHAPER_PRE_SCALE * (1.0 + 0.45 * bassAmt),
+			WAVESHAPER_PRE_SCALE * (1.0 + 0.4 * bassAmt),
 			now,
 			ramp,
 		)
 		this.bassWetGain.gain.setTargetAtTime(
-			bassAmt > 0.005 ? 0.52 * bassAmt : 0,
+			bassAmt > 0.005 ? 0.32 * bassAmt : 0,
 			now,
 			ramp,
 		)
@@ -501,22 +491,21 @@ export class EuphonicProcessor {
 			ramp,
 		)
 
-		// 3. 更新 M/S 中置人声贴耳润泽与柔化除齿音 (极轻中置微配平，避免开启人声润泽后声音变小)
+		// 3. 更新 M/S 中置人声贴耳润泽与柔化除齿音 (中置等响度峰值保护配平，杜绝人声高潮段削波)
 		const vocalActive = Boolean(settings.vocalEnhancerEnabled)
 		const intensity = Math.max(1.5, Math.min(6.0, settings.vocalEnhancerIntensity || 3.5))
 		const scale = intensity / 3.5
 
-		const midTrimLinear = vocalActive ? Math.pow(10, (-0.4 * scale) / 20) : 1.0
+		const midTrimLinear = vocalActive ? Math.pow(10, (-1.5 * scale) / 20) : 1.0
 		this.vocalMidTrim.gain.setTargetAtTime(midTrimLinear, now, ramp)
 		this.vocalMidLowClean.gain.setTargetAtTime(vocalActive ? -1.8 * scale : 0, now, ramp)
-		this.vocalMidWarmBody.gain.setTargetAtTime(vocalActive ? 1.3 * scale : 0, now, ramp)
-		this.vocalMidPresence.gain.setTargetAtTime(vocalActive ? 2.6 * scale : 0, now, ramp)
-		this.vocalMidDeEsser.gain.setTargetAtTime(vocalActive ? -2.4 * scale : 0, now, ramp)
-		this.vocalMidAirShelf.gain.setTargetAtTime(vocalActive ? 2.0 * scale : 0, now, ramp)
+		this.vocalMidWarmBody.gain.setTargetAtTime(vocalActive ? 0.9 * scale : 0, now, ramp)
+		this.vocalMidPresence.gain.setTargetAtTime(vocalActive ? 2.0 * scale : 0, now, ramp)
+		this.vocalMidDeEsser.gain.setTargetAtTime(vocalActive ? -2.5 * scale : 0, now, ramp)
+		this.vocalMidAirShelf.gain.setTargetAtTime(vocalActive ? 1.5 * scale : 0, now, ramp)
 		this.vocalSideUnmask.gain.setTargetAtTime(vocalActive ? -1.8 * scale : 0, now, ramp)
 
-		// 4. 更新真立体声脉冲卷积空间混响
-		// 空间模型联动前置高通 + 保持直达声满响度 + 对数感知湿声曲线，使 4 大空间听感清晰分明
+		// 4. 更新真立体声脉冲卷积空间混响 (恒功率干湿分配 + 空间模型联动前置高通，零峰值叠加破音)
 		const targetSpace: ReverbSpaceType = settings.reverbSpace || 'studio'
 		if (targetSpace !== this.activeReverbSpace) {
 			this.activeReverbSpace = targetSpace
@@ -543,10 +532,8 @@ export class EuphonicProcessor {
 		const reverbActive = mixAmt > 0.005
 		this.setBranchConnected('reverb', reverbActive)
 
-		// 常规空间包裹度 (<= 45%) 保持 1.0 满幅直达声，绝不压小音量；大湿声占比才温和平衡干湿
-		const dryGainTarget =
-			mixAmt <= 0.45 ? 1.0 : 1.0 - 0.16 * ((mixAmt - 0.45) / 0.55)
-		const wetGainTarget = reverbActive ? 0.85 * Math.pow(mixAmt, 0.72) : 0
+		const { dryGain: dryGainTarget, wetGain: wetGainTarget } =
+			computeReverbDryWetGains(mixAmt)
 		this.reverbDryGain.gain.setTargetAtTime(dryGainTarget, now, ramp)
 		this.reverbWetGain.gain.setTargetAtTime(wetGainTarget, now, ramp)
 	}

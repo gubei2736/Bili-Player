@@ -9,9 +9,7 @@ import {
 import { SpatialSurroundProcessor } from './SpatialSurroundProcessor'
 import {
 	EuphonicProcessor,
-	SAFETY_LIMITER_PRE_SCALE,
 	computeDynamicLoudnessGainsDb,
-	createSafetyLimiterCurve,
 } from './EuphonicProcessor'
 
 export interface AudioEngineContract {
@@ -89,11 +87,9 @@ export class DesktopAudioEngine implements AudioEngineContract {
 	private gainNode: GainNode | null = null
 	private compressorNode: DynamicsCompressorNode | null = null
 
-	// 夜间小音量动态等响度补偿滤波器 (Fletcher-Munson ISO 226)、临界透明峰值护栏与末端主音量总控
+	// 夜间小音量动态等响度补偿滤波器 (Fletcher-Munson ISO 226) 与末端主音量总控
 	private loudnessLowShelf: BiquadFilterNode | null = null
 	private loudnessHighShelf: BiquadFilterNode | null = null
-	private safetyLimiterPreGain: GainNode | null = null
-	private safetyLimiterNode: WaveShaperNode | null = null
 	private masterVolumeNode: GainNode | null = null
 	private dynamicLoudnessEnabled = false
 	private analyserNode: AnalyserNode | null = null
@@ -308,13 +304,13 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		this.gainNode = this.audioCtx.createGain()
 		lastNode.connect(this.gainNode)
 
-		// 8. DynamicsCompressorNode (专业广播级透明防削波母带限制器 - 消除抽吸感)
+		// 8. DynamicsCompressorNode (极高阈值兜底保护限制器：正常播放零介入，仅在极端手动推高 EQ 时防硬削波)
 		this.compressorNode = this.audioCtx.createDynamicsCompressor()
-		this.compressorNode.threshold.setValueAtTime(-2.0, this.audioCtx.currentTime)
-		this.compressorNode.knee.setValueAtTime(6.0, this.audioCtx.currentTime)
-		this.compressorNode.ratio.setValueAtTime(12.0, this.audioCtx.currentTime)
-		this.compressorNode.attack.setValueAtTime(0.003, this.audioCtx.currentTime)
-		this.compressorNode.release.setValueAtTime(0.20, this.audioCtx.currentTime)
+		this.compressorNode.threshold.setValueAtTime(-1.0, this.audioCtx.currentTime)
+		this.compressorNode.knee.setValueAtTime(2.0, this.audioCtx.currentTime)
+		this.compressorNode.ratio.setValueAtTime(20.0, this.audioCtx.currentTime)
+		this.compressorNode.attack.setValueAtTime(0.001, this.audioCtx.currentTime)
+		this.compressorNode.release.setValueAtTime(0.12, this.audioCtx.currentTime)
 		this.gainNode.connect(this.compressorNode)
 
 		// 8.5 夜间动态等响度补偿滤波器 (随主音量降低自动渐进补偿 65Hz 低频与 11.5kHz 空气泛音)
@@ -331,24 +327,11 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		this.compressorNode.connect(this.loudnessLowShelf)
 		this.loudnessLowShelf.connect(this.loudnessHighShelf)
 
-		// 8.8 临界透明安全峰值护栏 (|x| <= 0.90 严格恒等无损直通，仅对极端尖峰光滑压至 <= 0.985 防破音)
-		this.safetyLimiterPreGain = this.audioCtx.createGain()
-		this.safetyLimiterPreGain.gain.setValueAtTime(
-			SAFETY_LIMITER_PRE_SCALE,
-			this.audioCtx.currentTime,
-		)
-		this.safetyLimiterNode = this.audioCtx.createWaveShaper()
-		this.safetyLimiterNode.curve = createSafetyLimiterCurve()
-		this.safetyLimiterNode.oversample = '2x'
-
-		this.loudnessHighShelf.connect(this.safetyLimiterPreGain)
-		this.safetyLimiterPreGain.connect(this.safetyLimiterNode)
-
 		// 9. AnalyserNode (置于末端主音量衰减前，使小音量下频谱可视化依然饱满跳动)
 		this.analyserNode = this.audioCtx.createAnalyser()
 		this.analyserNode.fftSize = 256
 		this.analyserNode.smoothingTimeConstant = 0.8
-		this.safetyLimiterNode.connect(this.analyserNode)
+		this.loudnessHighShelf.connect(this.analyserNode)
 
 		// 10. 末端主音量控制节点 -> 输出到最终系统声卡
 		this.masterVolumeNode = this.audioCtx.createGain()
@@ -954,8 +937,10 @@ export class DesktopAudioEngine implements AudioEngineContract {
 			}
 		} else {
 			if (this.compressorNode) {
-				this.compressorNode.threshold.setTargetAtTime(0, this.audioCtx.currentTime, 0.05)
-				this.compressorNode.ratio.setTargetAtTime(1.0, this.audioCtx.currentTime, 0.05)
+				// 始终保持极高阈值透明保护限制器在线：正常 <= -0.8dBFS 信号零介入，仅对突发瞬态尖峰做动态平滑保护防破音
+				this.compressorNode.threshold.setTargetAtTime(-0.8, this.audioCtx.currentTime, 0.05)
+				this.compressorNode.knee.setTargetAtTime(1.5, this.audioCtx.currentTime, 0.05)
+				this.compressorNode.ratio.setTargetAtTime(20.0, this.audioCtx.currentTime, 0.05)
 			}
 		}
 

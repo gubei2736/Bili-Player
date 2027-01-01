@@ -48,7 +48,7 @@ const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
 			[0.027, -0.30],
 			[0.035, 0.22],
 		],
-		targetL2Norm: 0.92,
+		targetL2Norm: 0.78,
 	},
 	// 2. Livehouse：18ms 舞台纵深、1.25s 现场尾音、强烈左右不对称侧墙 slapback 反射与中低频鼓点回弹
 	livehouse: {
@@ -78,7 +78,7 @@ const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
 			[0.082, 0.30],
 			[0.098, -0.22],
 		],
-		targetL2Norm: 0.94,
+		targetL2Norm: 0.80,
 	},
 	// 3. 音乐厅：44ms 宽阔厅堂预延迟、60ms 慢涌起宏大云雾尾音、2.55s 悠长璀璨泛音与 1.65x 宽广侧向声场
 	hall: {
@@ -106,7 +106,7 @@ const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
 			[0.115, 0.32],
 			[0.149, -0.26],
 		],
-		targetL2Norm: 0.95,
+		targetL2Norm: 0.82,
 	},
 	// 4. 深夜卧室：12ms 近身温暖、2.6kHz->950Hz 浓厚软装吸音暖暗高频阻尼、丝绒般慵懒松弛包裹
 	lounge: {
@@ -133,7 +133,7 @@ const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
 			[0.043, 0.31],
 			[0.059, -0.22],
 		],
-		targetL2Norm: 0.92,
+		targetL2Norm: 0.78,
 	},
 }
 

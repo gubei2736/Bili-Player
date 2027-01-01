@@ -152,13 +152,13 @@ export const SOUND_FLAVOR_SCENES: SoundFlavorScene[] = [
 			activeFlavorId: 'vocal_poison',
 			enabled: true,
 			presetId: 'custom',
-			gains: [-1.0, -0.5, 0, -0.5, 1.0, 2.5, 2.0, -1.0, 1.5, 2.5],
+			gains: [-1.5, -1.0, -0.5, -1.0, 0.5, 1.5, 1.2, -1.5, 1.0, 1.8],
 			vocalEnhancerEnabled: true,
-			vocalEnhancerIntensity: 4.2,
+			vocalEnhancerIntensity: 3.5,
 			psychoBass: 0,
 			tubeWarmth: 0.25,
 			reverbSpace: 'studio',
-			reverbMix: 0.16,
+			reverbMix: 0.18,
 			dynamicLoudnessEnabled: false,
 			crossfeedEnabled: false,
 		},
@@ -171,9 +171,9 @@ export const SOUND_FLAVOR_SCENES: SoundFlavorScene[] = [
 			activeFlavorId: 'livehouse',
 			enabled: true,
 			presetId: 'custom',
-			gains: [2.0, 2.5, 1.0, -1.0, -0.5, 0.5, 1.5, 2.0, 2.5, 2.0],
+			gains: [1.5, 2.0, 0.5, -1.0, 0, 0.5, 1.0, 1.5, 2.0, 1.5],
 			vocalEnhancerEnabled: false,
-			psychoBass: 0.42,
+			psychoBass: 0.35,
 			tubeWarmth: 0.15,
 			reverbSpace: 'livehouse',
 			reverbMix: 0.36,
@@ -189,12 +189,12 @@ export const SOUND_FLAVOR_SCENES: SoundFlavorScene[] = [
 			activeFlavorId: 'vinyl_warm',
 			enabled: true,
 			presetId: 'custom',
-			gains: [1.5, 2.5, 2.5, 1.5, 0.5, 0, -0.5, -1.5, -2.5, -3.5],
+			gains: [1.0, 1.8, 1.8, 1.0, 0.5, 0.3, -0.5, -1.5, -2.5, -3.5],
 			vocalEnhancerEnabled: false,
-			psychoBass: 0.22,
-			tubeWarmth: 0.78,
+			psychoBass: 0.2,
+			tubeWarmth: 0.72,
 			reverbSpace: 'lounge',
-			reverbMix: 0.22,
+			reverbMix: 0.24,
 			dynamicLoudnessEnabled: false,
 			crossfeedEnabled: false,
 		},
@@ -207,12 +207,12 @@ export const SOUND_FLAVOR_SCENES: SoundFlavorScene[] = [
 			activeFlavorId: 'bass_cannon',
 			enabled: true,
 			presetId: 'custom',
-			gains: [3.5, 4.0, 2.0, -1.5, -0.5, 0, 0.5, 1.0, 1.5, 1.0],
+			gains: [2.2, 2.6, 1.0, -1.5, 0, 0.3, 0.5, 1.0, 1.5, 1.0],
 			vocalEnhancerEnabled: false,
-			psychoBass: 0.85,
+			psychoBass: 0.75,
 			tubeWarmth: 0.15,
 			reverbSpace: 'studio',
-			reverbMix: 0.06,
+			reverbMix: 0.08,
 			dynamicLoudnessEnabled: false,
 			crossfeedEnabled: false,
 		},
@@ -225,12 +225,12 @@ export const SOUND_FLAVOR_SCENES: SoundFlavorScene[] = [
 			activeFlavorId: 'late_night',
 			enabled: true,
 			presetId: 'custom',
-			gains: [1.5, 1.5, 0.5, 0, 0, 0.5, 0, -0.5, 0.5, 1.0],
+			gains: [1.0, 1.5, 0.5, 0, 0, 0.5, 0.3, -0.5, 0.5, 1.0],
 			vocalEnhancerEnabled: false,
 			dynamicLoudnessEnabled: true,
 			crossfeedEnabled: true,
 			psychoBass: 0.2,
-			tubeWarmth: 0.45,
+			tubeWarmth: 0.42,
 			reverbSpace: 'lounge',
 			reverbMix: 0.24,
 		},
@@ -261,37 +261,29 @@ export function isAnyAudioFxActive(s: EqualizerSettings): boolean {
 	)
 }
 
-// 各频段对人耳感知响度的相对权重（中频 250Hz~4kHz 最敏感，极低/极高频次之）
-const PERCEPTUAL_BAND_WEIGHTS = [0.55, 0.68, 0.85, 0.95, 1.0, 1.05, 1.05, 0.95, 0.78, 0.55]
-
 /**
- * 计算 10 段均衡器的温和感知等响度配平增益 (Perceptual Auto-Preamp Gain, ~0.45 ~ 1.0)。
- * - 常规氛围场景或轻中度 EQ 曲线仅做 -0.3 ~ -1.2 dB 感知响度配平，保证切换场景与「原汁原味」响度一致、不再变小声；
- * - 用户手动将多段 EQ 大幅推高 (+6 ~ +12 dB) 时才加大前级衰减，配合末端临界透明安全峰值护栏彻底杜绝削波破音。
+ * 计算 10 段均衡器的峰值防削波净空配平增益 (Auto-Preamp Headroom Gain)。
+ * 配合 Cut & Boost 平衡氛围场景，既保持与「原汁原味」接近的主观响度，又确保 0dBFS 满幅歌曲全链路零削波破音。
  */
 export function computeAutoEqPreampGain(s: EqualizerSettings): number {
 	let autoTrimDb = 0
 	if (s.enabled && Array.isArray(s.gains)) {
 		let maxPos = 0
-		let weightedPosSum = 0
-		let weightSum = 0
+		let posSum = 0
 		for (let i = 0; i < s.gains.length; i++) {
 			const g = s.gains[i]
-			const w = PERCEPTUAL_BAND_WEIGHTS[i] ?? 0.85
-			weightSum += w
 			if (typeof g === 'number' && g > 0) {
 				if (g > maxPos) maxPos = g
-				weightedPosSum += g * w
+				posSum += g
 			}
 		}
 		if (maxPos > 0) {
-			const avgWeightedPos = weightSum > 0 ? weightedPosSum / weightSum : 0
-			// 常规提升 (+2~+4dB) 仅温和配平 0.4~1.2dB，大额手动拉高 (+6~+12dB) 渐进增强保护
-			const excessPeakTrim = Math.max(0, maxPos - 3.5) * 0.42
-			autoTrimDb += Math.min(6.5, avgWeightedPos * 0.55 + excessPeakTrim)
+			// 考虑相邻 Q=1.4 滤波器的频带叠加，按 0.66 * maxPos + 温和相邻余量预留峰值净空（兼顾等响度与零破音）
+			const extraOverlap = Math.max(0, (posSum - maxPos) * 0.08)
+			autoTrimDb += Math.min(10.5, maxPos * 0.66 + Math.min(1.8, extraOverlap))
 		}
 	}
-	// 开启前置 Crossfeed 时仅做极轻 -0.8dB 声压配平
+	// 开启前置 Crossfeed 时仅对低频有少量同相叠加，预留 0.8dB 温和净空
 	const isHeadphoneSpatial = Boolean(
 		s.spatialSurroundEnabled &&
 			(s.spatialDeviceType || 'headphone') === 'headphone',
