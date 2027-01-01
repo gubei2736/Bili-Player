@@ -17,7 +17,7 @@ import {
 import {
 	bilibiliApi,
 	buildBilibiliTrackFromExternal,
-	useExternalMusicStore,
+	useExternalBindingsStore,
 	useQueueStore,
 	type BilibiliSearchVideo,
 	type BilibiliTrack,
@@ -26,6 +26,7 @@ import {
 	type ExternalTrackItem,
 } from '@bbplayer/shared-core'
 import { pageListCache } from '../../audio/playTrackHelper'
+import { toThumbnailUrl } from '../../utils/formatters'
 
 export interface BindExternalTrackModalProps {
 	isOpen: boolean
@@ -83,8 +84,8 @@ export const BindExternalTrackModal: React.FC<BindExternalTrackModalProps> = ({
 	onBound,
 	onUnbound,
 }) => {
-	const setBinding = useExternalMusicStore((s) => s.setBinding)
-	const removeBinding = useExternalMusicStore((s) => s.removeBinding)
+	const setBinding = useExternalBindingsStore((s) => s.setBinding)
+	const removeBinding = useExternalBindingsStore((s) => s.removeBinding)
 
 	const [keyword, setKeyword] = useState('')
 	const [results, setResults] = useState<BilibiliSearchVideo[]>([])
@@ -368,8 +369,10 @@ export const BindExternalTrackModal: React.FC<BindExternalTrackModalProps> = ({
 										<div className="w-20 h-12 rounded-lg overflow-hidden bg-black/40 flex-shrink-0 relative">
 											{cover && (
 												<img
-													src={cover}
+													src={toThumbnailUrl(cover, 160)}
 													alt=""
+													loading="lazy"
+													decoding="async"
 													referrerPolicy="no-referrer"
 													className="w-full h-full object-cover"
 												/>

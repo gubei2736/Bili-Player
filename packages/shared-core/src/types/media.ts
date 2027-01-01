@@ -74,6 +74,9 @@ export interface LocalTrack extends BaseTrack {
 	source: 'local'
 	localMetadata: {
 		localPath: string
+		fileSize?: number
+		album?: string
+		hasCover?: boolean
 	}
 }
 

@@ -1,3 +1,5 @@
+use lofty::prelude::*;
+use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -10,6 +12,9 @@ pub struct ScannedAudioFile {
     pub filename: String,
     pub title: String,
     pub artist: String,
+    pub album: Option<String>,
+    pub duration: u64,
+    pub has_cover: bool,
     pub size: u64,
     pub extension: String,
 }
@@ -54,6 +59,20 @@ pub fn is_path_authorized_audio(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// 读取已授权本地音频文件的内嵌封面图片及其 MIME 类型
+pub fn read_local_audio_cover(path: &Path) -> Option<(Vec<u8>, String)> {
+    let tagged_file = Probe::open(path).ok()?.read().ok()?;
+    let tag = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())?;
+    let pic = tag.pictures().first()?;
+    let mime = pic
+        .mime_type()
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| "image/jpeg".to_string());
+    Some((pic.data().to_vec(), mime))
+}
+
 /// Tauri Command: 批量登记已持久化本地曲目的父目录至白名单（仅受信任的 Tauri 前端可调用）
 #[tauri::command]
 pub fn authorize_local_music_paths(paths: Vec<String>) {
@@ -81,6 +100,91 @@ pub async fn pick_local_music_dir(default_dir: Option<String>) -> Result<Option<
         authorize_dir(f.path());
     }
     Ok(folder.map(|f| f.path().to_string_lossy().to_string()))
+}
+
+/// 文件名兜底解析："歌手 - 歌名" 或 "歌名"
+pub fn parse_filename_metadata(file_stem: &str) -> (String, String) {
+    if file_stem.contains(" - ") {
+        let parts: Vec<&str> = file_stem.splitn(2, " - ").collect();
+        (parts[0].trim().to_string(), parts[1].trim().to_string())
+    } else if file_stem.contains(" — ") {
+        let parts: Vec<&str> = file_stem.splitn(2, " — ").collect();
+        (parts[0].trim().to_string(), parts[1].trim().to_string())
+    } else if file_stem.contains('_') && !file_stem.starts_with('_') {
+        let parts: Vec<&str> = file_stem.splitn(2, '_').collect();
+        if parts[0].len() <= 20 && !parts[1].is_empty() {
+            (parts[0].trim().to_string(), parts[1].trim().to_string())
+        } else {
+            ("本地音乐".to_string(), file_stem.to_string())
+        }
+    } else {
+        ("本地音乐".to_string(), file_stem.to_string())
+    }
+}
+
+struct ExtractedAudioMeta {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration: u64,
+    has_cover: bool,
+}
+
+fn extract_embedded_audio_metadata(path: &Path) -> ExtractedAudioMeta {
+    let Ok(probe) = Probe::open(path) else {
+        return ExtractedAudioMeta {
+            title: None,
+            artist: None,
+            album: None,
+            duration: 0,
+            has_cover: false,
+        };
+    };
+    let Ok(tagged_file) = probe.read() else {
+        return ExtractedAudioMeta {
+            title: None,
+            artist: None,
+            album: None,
+            duration: 0,
+            has_cover: false,
+        };
+    };
+
+    let duration = tagged_file.properties().duration().as_secs();
+    let tag_opt = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag());
+
+    if let Some(tag) = tag_opt {
+        let title = tag
+            .title()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let artist = tag
+            .artist()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let album = tag
+            .album()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let has_cover = !tag.pictures().is_empty();
+        ExtractedAudioMeta {
+            title,
+            artist,
+            album,
+            duration,
+            has_cover,
+        }
+    } else {
+        ExtractedAudioMeta {
+            title: None,
+            artist: None,
+            album: None,
+            duration,
+            has_cover: false,
+        }
+    }
 }
 
 /// 递归扫描目录（限制最大递归深度为 6，防止无限循环或过深遍历）
@@ -112,31 +216,41 @@ fn scan_dir_recursive(dir: &Path, depth: usize, max_depth: usize, results: &mut 
                         .unwrap_or("")
                         .to_string();
 
-                    // 智能解析文件名："歌手 - 歌名" 或 "歌名"
-                    let (artist, title) = if file_stem.contains(" - ") {
-                        let parts: Vec<&str> = file_stem.splitn(2, " - ").collect();
-                        (parts[0].trim().to_string(), parts[1].trim().to_string())
-                    } else if file_stem.contains(" — ") {
-                        let parts: Vec<&str> = file_stem.splitn(2, " — ").collect();
-                        (parts[0].trim().to_string(), parts[1].trim().to_string())
-                    } else if file_stem.contains('_') && !file_stem.starts_with('_') {
-                        let parts: Vec<&str> = file_stem.splitn(2, '_').collect();
-                        if parts[0].len() <= 20 && !parts[1].is_empty() {
-                            (parts[0].trim().to_string(), parts[1].trim().to_string())
-                        } else {
-                            ("本地音乐".to_string(), file_stem.clone())
-                        }
-                    } else {
-                        ("本地音乐".to_string(), file_stem.clone())
-                    };
+                    let embedded = extract_embedded_audio_metadata(&path);
+                    let (fallback_artist, fallback_title) = parse_filename_metadata(&file_stem);
+
+                    let title = embedded
+                        .title
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            if fallback_title.is_empty() {
+                                file_stem.clone()
+                            } else {
+                                fallback_title
+                            }
+                        });
+
+                    let artist = embedded
+                        .artist
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            if fallback_artist.is_empty() {
+                                "本地歌手".to_string()
+                            } else {
+                                fallback_artist
+                            }
+                        });
 
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
 
                     results.push(ScannedAudioFile {
                         path: path.to_string_lossy().to_string(),
                         filename,
-                        title: if title.is_empty() { file_stem } else { title },
-                        artist: if artist.is_empty() { "本地歌手".to_string() } else { artist },
+                        title,
+                        artist,
+                        album: embedded.album,
+                        duration: embedded.duration,
+                        has_cover: embedded.has_cover,
                         size,
                         extension: lower_ext,
                     });
@@ -170,4 +284,25 @@ pub async fn scan_local_music_dir(dir_path: String) -> Result<Vec<ScannedAudioFi
     })
     .await
     .map_err(|e| format!("扫描目录任务异常: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_filename_metadata_fallback() {
+        assert_eq!(
+            parse_filename_metadata("周杰伦 - 晴天"),
+            ("周杰伦".to_string(), "晴天".to_string())
+        );
+        assert_eq!(
+            parse_filename_metadata("宇多田光 — One Last Kiss"),
+            ("宇多田光".to_string(), "One Last Kiss".to_string())
+        );
+        assert_eq!(
+            parse_filename_metadata("纯音乐无歌手"),
+            ("本地音乐".to_string(), "纯音乐无歌手".to_string())
+        );
+    }
 }

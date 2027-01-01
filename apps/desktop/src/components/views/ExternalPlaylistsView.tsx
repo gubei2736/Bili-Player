@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react'
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react'
 import {
 	Cloud,
 	RefreshCw,
@@ -13,14 +13,22 @@ import {
 	FolderPlus,
 	Loader2,
 	AlertCircle,
+	AlertTriangle,
 	Music2,
 	Disc3,
 	SlidersHorizontal,
+	Sparkles,
+	Square,
 } from 'lucide-react'
 import {
+	bilibiliApi,
 	buildBilibiliTrackFromExternal,
 	neteaseAuthApi,
+	parseDurationString,
 	qqMusicAuthApi,
+	selectBestMatchVideo,
+	stripHtmlTags,
+	useExternalBindingsStore,
 	useExternalMusicStore,
 	useQueueStore,
 	type BilibiliTrack,
@@ -36,11 +44,16 @@ import { desktopAudioEngine } from '../../audio/DesktopAudioEngine'
 import { ThirdPartyQrLoginModal } from '../modals/ThirdPartyQrLoginModal'
 import { BindExternalTrackModal } from '../modals/BindExternalTrackModal'
 import { AddToPlaylistModal } from '../modals/AddToPlaylistModal'
+import { VirtualTrackList } from '../common/VirtualTrackList'
+import { toThumbnailUrl } from '../../utils/formatters'
+import { getExternalSmartBindEnabled } from '../../utils/externalPlaylistSettings'
 
 export interface ExternalPlaylistsViewProps {
 	onExportTrack?: (track: Track) => void
 	onBatchExport?: (title: string, tracks: Track[]) => void
 }
+
+const SMART_BIND_DELAY_MS = 1200
 
 function formatDuration(seconds: number): string {
 	if (!seconds || Number.isNaN(seconds)) return '--:--'
@@ -57,6 +70,13 @@ function formatSyncTime(ts: number | null): string {
 	return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`
 }
 
+function normalizeCoverHttps(raw?: string): string | undefined {
+	if (!raw) return undefined
+	if (raw.startsWith('//')) return `https:${raw}`
+	if (raw.startsWith('http://')) return `https://${raw.slice(7)}`
+	return raw
+}
+
 export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 	onExportTrack,
 	onBatchExport,
@@ -64,11 +84,14 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 	const accounts = useExternalMusicStore((s) => s.accounts)
 	const playlistsByPlatform = useExternalMusicStore((s) => s.playlists)
 	const lastSyncedAt = useExternalMusicStore((s) => s.lastSyncedAt)
-	const bindings = useExternalMusicStore((s) => s.bindings)
 	const updateAccountProfile = useExternalMusicStore((s) => s.updateAccountProfile)
 	const logoutPlatform = useExternalMusicStore((s) => s.logoutPlatform)
 	const setPlaylists = useExternalMusicStore((s) => s.setPlaylists)
 	const setPlaylistTracks = useExternalMusicStore((s) => s.setPlaylistTracks)
+
+	// 直接订阅独立的轻量绑定 Store，避免高频修改绑定时触发歌单大对象重渲染与序列化
+	const bindings = useExternalBindingsStore((s) => s.bindings)
+	const setBinding = useExternalBindingsStore((s) => s.setBinding)
 
 	const { setQueue, queue, currentIndex } = useQueueStore()
 
@@ -83,6 +106,32 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 
 	const [searchKeyword, setSearchKeyword] = useState('')
 	const [bindFilter, setBindFilter] = useState<'all' | 'bound' | 'unbound'>('all')
+
+	// 设置项控制：是否展示「一键智能预绑定」（默认关闭）
+	const [smartBindEnabled, setSmartBindEnabled] = useState<boolean>(() =>
+		getExternalSmartBindEnabled(),
+	)
+	const [smartBindState, setSmartBindState] = useState<{
+		running: boolean
+		processed: number
+		total: number
+		matched: number
+		skipped: number
+		currentTitle: string
+	} | null>(null)
+	const smartBindAbortRef = useRef<AbortController | null>(null)
+
+	useEffect(() => {
+		const handleToggleEvent = (e: Event) => {
+			const detail = (e as CustomEvent<{ enabled?: boolean }>).detail
+			setSmartBindEnabled(detail?.enabled ?? getExternalSmartBindEnabled())
+		}
+		window.addEventListener('bbplayer:external-smart-bind-change', handleToggleEvent)
+		return () => {
+			window.removeEventListener('bbplayer:external-smart-bind-change', handleToggleEvent)
+			smartBindAbortRef.current?.abort()
+		}
+	}, [])
 
 	// 绑定 / 修改目标歌曲弹窗状态
 	const [bindModalState, setBindModalState] = useState<{
@@ -107,6 +156,11 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 		}
 		return null
 	}, [queue, currentIndex])
+
+	const stopSmartBind = useCallback(() => {
+		smartBindAbortRef.current?.abort()
+		smartBindAbortRef.current = null
+	}, [])
 
 	const refreshPlaylistsForPlatform = useCallback(
 		async (platform: ExternalMusicPlatform, accountOverride?: ExternalAccountInfo) => {
@@ -175,6 +229,8 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 	)
 
 	const handleSwitchPlatform = (platform: ExternalMusicPlatform) => {
+		stopSmartBind()
+		setSmartBindState(null)
 		setActivePlatform(platform)
 		setSelectedPlaylistId(null)
 		setSearchKeyword('')
@@ -184,6 +240,8 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 	}
 
 	const handleOpenPlaylist = (pl: ExternalPlaylistSummary) => {
+		stopSmartBind()
+		setSmartBindState(null)
 		setSelectedPlaylistId(pl.id)
 		setSearchKeyword('')
 		setBindFilter('all')
@@ -198,7 +256,7 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 			clickedItem: ExternalTrackItem,
 			overrideBinding?: ExternalTrackBiliBinding,
 		) => {
-			const latestBindings = useExternalMusicStore.getState().bindings
+			const latestBindings = useExternalBindingsStore.getState().bindings
 			const targetBinding = overrideBinding || latestBindings[clickedItem.sourceKey]
 			if (!targetBinding) return
 
@@ -233,13 +291,13 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 
 	const handleClickTrackRow = (item: ExternalTrackItem) => {
 		const existingBinding = bindings[item.sourceKey]
-		if (existingBinding) {
-			// 已记录目标歌曲：直接播放，不再弹出搜索
+		if (existingBinding && !existingBinding.invalid) {
+			// 已记录有效目标歌曲：直接播放，不再弹出搜索
 			playBoundExternalItem(item, existingBinding).catch((err) => {
 				console.error('播放已绑定外部歌单曲目失败:', err)
 			})
 		} else {
-			// 首次点击未绑定歌曲：自动填入歌名、歌手发起搜索，选定后记录并立即播放
+			// 未绑定或已标记失效：自动填入歌名、歌手发起搜索，选定后记录并立即播放
 			setBindModalState({ track: item, autoPlay: true })
 		}
 	}
@@ -249,7 +307,7 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 		const boundTracks: BilibiliTrack[] = []
 		for (const item of selectedPlaylist.tracks) {
 			const b = bindings[item.sourceKey]
-			if (b) {
+			if (b && !b.invalid) {
 				boundTracks.push(buildBilibiliTrackFromExternal(item, b))
 			}
 		}
@@ -265,13 +323,136 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 		const boundTracks: BilibiliTrack[] = []
 		for (const item of selectedPlaylist.tracks) {
 			const b = bindings[item.sourceKey]
-			if (b) {
+			if (b && !b.invalid) {
 				boundTracks.push(buildBilibiliTrackFromExternal(item, b))
 			}
 		}
 		if (boundTracks.length === 0) return
 		onBatchExport(selectedPlaylist.name, boundTracks)
 	}
+
+	// 可选的「一键智能预绑定」：复用 shared-core 的 selectBestMatchVideo 打分引擎
+	const handleStartSmartBind = useCallback(async () => {
+		if (!selectedPlaylist?.tracks || smartBindState?.running) return
+
+		const latestBindings = useExternalBindingsStore.getState().bindings
+		const unboundTargets = selectedPlaylist.tracks.filter((item) => {
+			const b = latestBindings[item.sourceKey]
+			return !b || b.invalid
+		})
+		if (unboundTargets.length === 0) return
+
+		const controller = new AbortController()
+		smartBindAbortRef.current = controller
+
+		let matched = 0
+		let skipped = 0
+		const total = unboundTargets.length
+
+		setSmartBindState({
+			running: true,
+			processed: 0,
+			total,
+			matched: 0,
+			skipped: 0,
+			currentTitle: unboundTargets[0]?.title || '',
+		})
+
+		try {
+			for (let i = 0; i < unboundTargets.length; i++) {
+				if (controller.signal.aborted) break
+
+				const item = unboundTargets[i]!
+				setSmartBindState({
+					running: true,
+					processed: i,
+					total,
+					matched,
+					skipped,
+					currentTitle: item.title,
+				})
+
+				const primaryArtist = item.artists?.[0] || item.artist || ''
+				const keyword = `${item.title} ${primaryArtist}`.trim()
+
+				let foundBinding = false
+				if (keyword) {
+					try {
+						const searchRes = await bilibiliApi.searchVideos({
+							keyword,
+							page: 1,
+							signal: controller.signal,
+						})
+						if (controller.signal.aborted) break
+
+						if (searchRes.isOk() && searchRes.value.result?.length > 0) {
+							const best = selectBestMatchVideo(searchRes.value.result, {
+								title: item.title,
+								artists: item.artists?.length ? item.artists : [item.artist],
+								album: item.album || '',
+								duration: (item.duration || 0) * 1000,
+								coverUrl: item.coverUrl || '',
+							})
+
+							if (best) {
+								const cleanTitle = stripHtmlTags(best.title)
+								const durationSec =
+									parseDurationString(best.duration) || item.duration || 180
+								setBinding(item.sourceKey, {
+									sourceKey: item.sourceKey,
+									bvid: best.bvid,
+									cid: null,
+									isMultiPage: false,
+									biliTitle: cleanTitle,
+									biliAuthor: best.author || '未知UP主',
+									biliDuration: durationSec,
+									biliCoverUrl: normalizeCoverHttps(best.pic),
+									boundAt: Date.now(),
+								})
+								foundBinding = true
+							}
+						}
+					} catch {}
+				}
+
+				if (foundBinding) {
+					matched += 1
+				} else {
+					skipped += 1
+				}
+
+				setSmartBindState({
+					running: true,
+					processed: i + 1,
+					total,
+					matched,
+					skipped,
+					currentTitle: item.title,
+				})
+
+				if (i + 1 < unboundTargets.length && !controller.signal.aborted) {
+					await new Promise<void>((resolve) => {
+						const t = setTimeout(resolve, SMART_BIND_DELAY_MS)
+						controller.signal.addEventListener(
+							'abort',
+							() => {
+								clearTimeout(t)
+								resolve()
+							},
+							{ once: true },
+						)
+					})
+				}
+			}
+		} finally {
+			if (smartBindAbortRef.current === controller) {
+				smartBindAbortRef.current = null
+			}
+			setSmartBindState((prev) =>
+				prev ? { ...prev, running: false } : null,
+			)
+		}
+	}, [selectedPlaylist, smartBindState?.running, setBinding])
 
 	const { createdPlaylists, subscribedPlaylists } = useMemo(() => {
 		const created: ExternalPlaylistSummary[] = []
@@ -291,14 +472,19 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 		[selectedPlaylist],
 	)
 	const detailBoundCount = useMemo(
-		() => detailTracks.filter((t) => Boolean(bindings[t.sourceKey])).length,
+		() => detailTracks.filter((t) => Boolean(bindings[t.sourceKey] && !bindings[t.sourceKey]?.invalid)).length,
 		[detailTracks, bindings],
+	)
+	const detailUnboundCount = useMemo(
+		() => Math.max(0, detailTracks.length - detailBoundCount),
+		[detailTracks.length, detailBoundCount],
 	)
 
 	const filteredDetailTracks = useMemo(() => {
 		const kw = searchKeyword.trim().toLowerCase()
 		return detailTracks.filter((item) => {
-			const isBound = Boolean(bindings[item.sourceKey])
+			const b = bindings[item.sourceKey]
+			const isBound = Boolean(b && !b.invalid)
 			if (bindFilter === 'bound' && !isBound) return false
 			if (bindFilter === 'unbound' && isBound) return false
 			if (!kw) return true
@@ -382,8 +568,10 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 					<div className="flex items-center gap-3 min-w-0">
 						{currentAccount.avatarUrl ? (
 							<img
-								src={currentAccount.avatarUrl}
+								src={toThumbnailUrl(currentAccount.avatarUrl, 100)}
 								alt=""
+								loading="lazy"
+								decoding="async"
 								referrerPolicy="no-referrer"
 								className="w-10 h-10 rounded-full object-cover border border-white/15 shrink-0"
 							/>
@@ -430,6 +618,8 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 						<button
 							type="button"
 							onClick={() => {
+								stopSmartBind()
+								setSmartBindState(null)
 								setSelectedPlaylistId(null)
 								logoutPlatform(activePlatform)
 							}}
@@ -512,7 +702,7 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 									<div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
 										{createdPlaylists.map((pl) => {
 											const cachedBound = pl.tracks
-												? pl.tracks.filter((t) => Boolean(bindings[t.sourceKey])).length
+												? pl.tracks.filter((t) => Boolean(bindings[t.sourceKey] && !bindings[t.sourceKey]?.invalid)).length
 												: null
 											return (
 												<button
@@ -524,8 +714,10 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 													<div className="aspect-square w-full rounded-xl overflow-hidden bg-black/40 relative">
 														{pl.coverUrl ? (
 															<img
-																src={pl.coverUrl}
+																src={toThumbnailUrl(pl.coverUrl, 240)}
 																alt=""
+																loading="lazy"
+																decoding="async"
 																referrerPolicy="no-referrer"
 																className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
 															/>
@@ -566,7 +758,7 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 									<div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
 										{subscribedPlaylists.map((pl) => {
 											const cachedBound = pl.tracks
-												? pl.tracks.filter((t) => Boolean(bindings[t.sourceKey])).length
+												? pl.tracks.filter((t) => Boolean(bindings[t.sourceKey] && !bindings[t.sourceKey]?.invalid)).length
 												: null
 											return (
 												<button
@@ -578,8 +770,10 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 													<div className="aspect-square w-full rounded-xl overflow-hidden bg-black/40 relative">
 														{pl.coverUrl ? (
 															<img
-																src={pl.coverUrl}
+																src={toThumbnailUrl(pl.coverUrl, 240)}
 																alt=""
+																loading="lazy"
+																decoding="async"
 																referrerPolicy="no-referrer"
 																className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
 															/>
@@ -623,7 +817,11 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 						<div className="flex items-center gap-3.5 min-w-0">
 							<button
 								type="button"
-								onClick={() => setSelectedPlaylistId(null)}
+								onClick={() => {
+									stopSmartBind()
+									setSmartBindState(null)
+									setSelectedPlaylistId(null)
+								}}
 								className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-muted-foreground hover:text-foreground transition-colors shrink-0"
 								title="返回歌单列表"
 							>
@@ -632,8 +830,10 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 							<div className="w-14 h-14 rounded-xl overflow-hidden bg-black/40 shrink-0">
 								{selectedPlaylist.coverUrl ? (
 									<img
-										src={selectedPlaylist.coverUrl}
+										src={toThumbnailUrl(selectedPlaylist.coverUrl, 160)}
 										alt=""
+										loading="lazy"
+										decoding="async"
 										referrerPolicy="no-referrer"
 										className="w-full h-full object-cover"
 									/>
@@ -670,6 +870,32 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 								<Play className="w-3.5 h-3.5 fill-current" />
 								<span>播放已关联 ({detailBoundCount})</span>
 							</button>
+
+							{/* 设置页开启「一键智能预绑定」后展示 */}
+							{smartBindEnabled &&
+								(smartBindState?.running ? (
+									<button
+										type="button"
+										onClick={stopSmartBind}
+										className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/35 text-rose-300 text-xs font-semibold transition-colors"
+										title="立即停止当前批量智能预绑定任务"
+									>
+										<Square className="w-3 h-3 fill-current" />
+										<span>停止预绑定</span>
+									</button>
+								) : (
+									<button
+										type="button"
+										onClick={handleStartSmartBind}
+										disabled={detailUnboundCount === 0 || loadingTracks}
+										className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-40 border border-sky-500/30 text-sky-300 text-xs font-semibold transition-colors"
+										title="复用内置多维打分引擎自动为未关联曲目匹配 B 站音源，完成后仍可逐首手动改绑"
+									>
+										<Sparkles className="w-3.5 h-3.5" />
+										<span>一键智能预绑定 ({detailUnboundCount})</span>
+									</button>
+								))}
+
 							{onBatchExport && (
 								<button
 									type="button"
@@ -699,6 +925,59 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 						</div>
 					</div>
 
+					{/* Smart Bind Progress Banner */}
+					{smartBindState && (
+						<div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 space-y-2 text-xs">
+							<div className="flex items-center justify-between gap-2">
+								<div className="flex items-center gap-2 min-w-0">
+									{smartBindState.running ? (
+										<Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
+									) : (
+										<CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+									)}
+									<span className="font-semibold text-foreground truncate">
+										{smartBindState.running
+											? `正在智能匹配：${smartBindState.currentTitle}`
+											: '智能预绑定任务已结束'}
+									</span>
+								</div>
+								<div className="flex items-center gap-3 text-[11px] font-mono text-muted-foreground shrink-0">
+									<span>
+										进度 {smartBindState.processed}/{smartBindState.total}
+									</span>
+									<span className="text-emerald-400">
+										成功 {smartBindState.matched}
+									</span>
+									<span>跳过 {smartBindState.skipped}</span>
+									{!smartBindState.running && (
+										<button
+											type="button"
+											onClick={() => setSmartBindState(null)}
+											className="text-muted-foreground hover:text-foreground underline"
+										>
+											关闭
+										</button>
+									)}
+								</div>
+							</div>
+							<div className="w-full h-1.5 rounded-full bg-black/30 overflow-hidden">
+								<div
+									className="h-full bg-sky-400 rounded-full transition-all duration-300"
+									style={{
+										width: `${
+											smartBindState.total > 0
+												? Math.min(
+														100,
+														(smartBindState.processed / smartBindState.total) * 100,
+													)
+												: 0
+										}%`,
+									}}
+								/>
+							</div>
+						</div>
+					)}
+
 					{/* Filter Bar */}
 					<div className="flex flex-wrap items-center justify-between gap-3">
 						<div className="relative flex-1 min-w-[200px] max-w-sm">
@@ -720,7 +999,7 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 									{ id: 'bound', label: `已关联 (${detailBoundCount})` },
 									{
 										id: 'unbound',
-										label: `待关联 (${Math.max(0, detailTracks.length - detailBoundCount)})`,
+										label: `待关联 (${detailUnboundCount})`,
 									},
 								] as const
 							).map((f) => (
@@ -740,7 +1019,7 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 						</div>
 					</div>
 
-					{/* Track Rows */}
+					{/* Track Rows (Virtualized for 1000+ songs) */}
 					{loadingTracks && detailTracks.length === 0 ? (
 						<div className="py-16 flex flex-col items-center justify-center gap-3 text-muted-foreground">
 							<Loader2 className="w-6 h-6 animate-spin text-primary" />
@@ -751,134 +1030,165 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 							当前筛选条件下没有曲目
 						</div>
 					) : (
-						<div className="rounded-2xl bg-white/[0.02] border border-white/5 overflow-hidden divide-y divide-white/[0.04]">
-							{filteredDetailTracks.map((item, idx) => {
-								const binding = bindings[item.sourceKey]
-								const isActivePlaying = activePlayingSourceKey === item.sourceKey
-								return (
-									<div
-										key={item.sourceKey}
-										onClick={() => handleClickTrackRow(item)}
-										className={`group flex items-center gap-3 px-3.5 py-2.5 cursor-pointer transition-colors ${
-											isActivePlaying
-												? 'bg-primary/10'
-												: 'hover:bg-white/[0.04]'
-										}`}
-									>
-										<span className="w-7 text-center text-[11px] font-mono text-muted-foreground shrink-0">
-											{idx + 1}
-										</span>
+						<div className="rounded-2xl bg-white/[0.02] border border-white/5 overflow-hidden">
+							<VirtualTrackList
+								items={filteredDetailTracks}
+								estimateSize={56}
+								getItemKey={(item) => item.sourceKey}
+								rowClassName="border-b border-white/[0.04] last:border-b-0"
+								renderItem={(item, idx) => {
+									const binding = bindings[item.sourceKey]
+									const isInvalidBinding = Boolean(binding?.invalid)
+									const isActivePlaying = activePlayingSourceKey === item.sourceKey
+									return (
+										<div
+											onClick={() => handleClickTrackRow(item)}
+											className={`group flex items-center gap-3 px-3.5 py-2.5 cursor-pointer transition-colors ${
+												isActivePlaying
+													? 'bg-primary/10'
+													: 'hover:bg-white/[0.04]'
+											}`}
+										>
+											<span className="w-7 text-center text-[11px] font-mono text-muted-foreground shrink-0">
+												{idx + 1}
+											</span>
 
-										<div className="w-9 h-9 rounded-lg overflow-hidden bg-black/40 shrink-0">
-											{item.coverUrl ? (
-												<img
-													src={item.coverUrl}
-													alt=""
-													referrerPolicy="no-referrer"
-													className="w-full h-full object-cover"
-												/>
-											) : (
-												<div className="w-full h-full flex items-center justify-center text-muted-foreground/40">
-													<Music2 className="w-4 h-4" />
-												</div>
-											)}
-										</div>
+											<div className="w-9 h-9 rounded-lg overflow-hidden bg-black/40 shrink-0">
+												{item.coverUrl ? (
+													<img
+														src={toThumbnailUrl(item.coverUrl, 120)}
+														alt=""
+														loading="lazy"
+														decoding="async"
+														referrerPolicy="no-referrer"
+														className="w-full h-full object-cover"
+													/>
+												) : (
+													<div className="w-full h-full flex items-center justify-center text-muted-foreground/40">
+														<Music2 className="w-4 h-4" />
+													</div>
+												)}
+											</div>
 
-										<div className="flex-1 min-w-0">
-											<p
-												className={`text-xs font-semibold truncate ${
-													isActivePlaying
-														? 'text-primary'
-														: 'text-foreground group-hover:text-primary'
-												}`}
-												title={item.title}
-											>
-												{item.title}
-											</p>
-											<p className="text-[11px] text-muted-foreground truncate">
-												{item.artist}
-												{item.album ? ` · ${item.album}` : ''}
-											</p>
-										</div>
-
-										{/* Binding status badge */}
-										<div className="hidden md:flex items-center shrink-0 max-w-[240px]">
-											{binding ? (
-												<span
-													title={`已关联目标歌曲：${binding.biliTitle} (${binding.bvid})`}
-													className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[10px] text-emerald-300 truncate max-w-full"
+											<div className="flex-1 min-w-0">
+												<p
+													className={`text-xs font-semibold truncate ${
+														isActivePlaying
+															? 'text-primary'
+															: isInvalidBinding
+																? 'text-amber-300/90'
+																: 'text-foreground group-hover:text-primary'
+													}`}
+													title={item.title}
 												>
-													<CheckCircle2 className="w-3 h-3 shrink-0" />
-													<span className="truncate">
-														{binding.bvid}
-														{binding.pageIndex ? ` P${binding.pageIndex}` : ''}
-													</span>
-												</span>
-											) : (
-												<span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/10 text-[10px] text-muted-foreground">
-													<Search className="w-2.5 h-2.5" />
-													<span>点击搜索绑定</span>
-												</span>
-											)}
-										</div>
+													{item.title}
+												</p>
+												<p className="text-[11px] text-muted-foreground truncate">
+													{item.artist}
+													{item.album ? ` · ${item.album}` : ''}
+												</p>
+											</div>
 
-										<span className="w-11 text-right text-[11px] font-mono text-muted-foreground/80 shrink-0">
-											{formatDuration(binding?.biliDuration || item.duration)}
-										</span>
-
-										{/* Actions */}
-										<div className="flex items-center gap-1 shrink-0">
-											<button
-												type="button"
-												onClick={(e) => {
-													e.stopPropagation()
-													setBindModalState({
-														track: item,
-														autoPlay: !binding,
-													})
-												}}
-												title={binding ? '修改目标 B 站歌曲' : '搜索并绑定目标歌曲'}
-												className="p-1.5 rounded-lg bg-white/[0.04] hover:bg-[#00AEEC]/20 text-muted-foreground hover:text-[#00AEEC] transition-colors"
-											>
-												<Link2 className="w-3.5 h-3.5" />
-											</button>
-
-											{binding && (
-												<>
-													<button
-														type="button"
-														onClick={(e) => {
-															e.stopPropagation()
-															setAddToPlaylistTrack(
-																buildBilibiliTrackFromExternal(item, binding),
-															)
-														}}
-														title="收藏到本地歌单"
-														className="p-1.5 rounded-lg hover:bg-white/10 text-muted-foreground hover:text-primary transition-colors"
+											{/* Binding status badge */}
+											<div className="hidden md:flex items-center shrink-0 max-w-[240px]">
+												{binding && isInvalidBinding ? (
+													<span
+														title={
+															binding.invalidReason ||
+															'原绑定 B 站稿件已失效，点击重新选择音源'
+														}
+														className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] text-amber-300 truncate max-w-full"
 													>
-														<FolderPlus className="w-3.5 h-3.5" />
-													</button>
-													{onExportTrack && (
+														<AlertTriangle className="w-3 h-3 shrink-0" />
+														<span className="truncate">音源已失效 · 点击重绑</span>
+													</span>
+												) : binding ? (
+													<span
+														title={`已关联目标歌曲：${binding.biliTitle} (${binding.bvid})`}
+														className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[10px] text-emerald-300 truncate max-w-full"
+													>
+														<CheckCircle2 className="w-3 h-3 shrink-0" />
+														<span className="truncate">
+															{binding.bvid}
+															{binding.pageIndex ? ` P${binding.pageIndex}` : ''}
+														</span>
+													</span>
+												) : (
+													<span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/10 text-[10px] text-muted-foreground">
+														<Search className="w-2.5 h-2.5" />
+														<span>点击搜索绑定</span>
+													</span>
+												)}
+											</div>
+
+											<span className="w-11 text-right text-[11px] font-mono text-muted-foreground/80 shrink-0">
+												{formatDuration(binding?.biliDuration || item.duration)}
+											</span>
+
+											{/* Actions */}
+											<div className="flex items-center gap-1 shrink-0">
+												<button
+													type="button"
+													onClick={(e) => {
+														e.stopPropagation()
+														setBindModalState({
+															track: item,
+															autoPlay: !binding || isInvalidBinding,
+														})
+													}}
+													title={
+														isInvalidBinding
+															? '原音源已失效，重新绑定 B 站目标歌曲'
+															: binding
+																? '修改目标 B 站歌曲'
+																: '搜索并绑定目标歌曲'
+													}
+													className={`p-1.5 rounded-lg transition-colors ${
+														isInvalidBinding
+															? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+															: 'bg-white/[0.04] hover:bg-[#00AEEC]/20 text-muted-foreground hover:text-[#00AEEC]'
+													}`}
+												>
+													<Link2 className="w-3.5 h-3.5" />
+												</button>
+
+												{binding && !isInvalidBinding && (
+													<>
 														<button
 															type="button"
 															onClick={(e) => {
 																e.stopPropagation()
-																onExportTrack(
+																setAddToPlaylistTrack(
 																	buildBilibiliTrackFromExternal(item, binding),
 																)
 															}}
-															title="导出音频"
-															className="p-1.5 rounded-lg hover:bg-white/10 text-muted-foreground hover:text-foreground transition-colors"
+															title="收藏到本地歌单"
+															className="p-1.5 rounded-lg hover:bg-white/10 text-muted-foreground hover:text-primary transition-colors"
 														>
-															<Download className="w-3.5 h-3.5" />
+															<FolderPlus className="w-3.5 h-3.5" />
 														</button>
-													)}
-												</>
-											)}
+														{onExportTrack && (
+															<button
+																type="button"
+																onClick={(e) => {
+																	e.stopPropagation()
+																	onExportTrack(
+																		buildBilibiliTrackFromExternal(item, binding),
+																	)
+																}}
+																title="导出音频"
+																className="p-1.5 rounded-lg hover:bg-white/10 text-muted-foreground hover:text-foreground transition-colors"
+															>
+																<Download className="w-3.5 h-3.5" />
+															</button>
+														)}
+													</>
+												)}
+											</div>
 										</div>
-									</div>
-								)
-							})}
+									)
+								}}
+							/>
 						</div>
 					)}
 				</div>

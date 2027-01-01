@@ -1,5 +1,6 @@
 import {
 	bilibiliApi,
+	useExternalMusicStore,
 	useHistoryStore,
 	useQueueStore,
 	type Track,
@@ -19,7 +20,7 @@ export const pageListCache = new Map<string, any[]>()
 
 let cachedProxyInfo: { port: number; token: string } | null = null
 
-async function getProxyInfo(): Promise<{ port: number; token: string } | null> {
+export async function getStreamProxyInfo(): Promise<{ port: number; token: string } | null> {
 	if (cachedProxyInfo && cachedProxyInfo.port > 0 && cachedProxyInfo.token) {
 		return cachedProxyInfo
 	}
@@ -34,6 +35,18 @@ async function getProxyInfo(): Promise<{ port: number; token: string } | null> {
 		await new Promise((r) => setTimeout(r, 80))
 	}
 	return null
+}
+
+const getProxyInfo = getStreamProxyInfo
+
+export function buildLocalCoverUrl(
+	proxy: { port: number; token: string } | null,
+	localPath?: string,
+): string | null {
+	if (!proxy || !localPath) return null
+	return `http://127.0.0.1:${proxy.port}/local_cover?path=${encodeURIComponent(
+		localPath,
+	)}&token=${encodeURIComponent(proxy.token)}`
 }
 
 /**
@@ -192,6 +205,71 @@ export function schedulePrefetchNextTrack(): void {
 
 let currentLoadingTrackKey: string | null = null
 let latestPlayRequestId = 0
+let consecutiveInvalidSkipCount = 0
+const MAX_CONSECUTIVE_INVALID_SKIPS = 3
+
+/**
+ * 识别 B 站稿件下架、不可见或分 P 失效等不可恢复错误（与临时网络抖动区分开）。
+ */
+export function isInvalidBilibiliMediaError(err: unknown): boolean {
+	const raw =
+		err instanceof Error
+			? err.message
+			: typeof err === 'string'
+				? err
+				: String((err as any)?.message || err || '')
+	if (!raw) return false
+	const msg = raw.toLowerCase()
+
+	// B 站常见稿件失效业务码与明确文案
+	if (
+		/(?:code[:=\s]*-?404\b|-404\b|62002\b|62004\b|62012\b|http\s*404\b)/i.test(
+			msg,
+		)
+	) {
+		return true
+	}
+	const invalidKeywords = [
+		'稿件不可见',
+		'稿件已失效',
+		'视频已失效',
+		'视频不存在',
+		'啥都木有',
+		'已下架',
+		'无法获取该视频的分 p cid 信息',
+		'无法获取该视频的分p cid 信息',
+		'nothing found',
+	]
+	return invalidKeywords.some((kw) => msg.includes(kw))
+}
+
+function markQueueTrackInvalid(targetKey: string, bvid: string): void {
+	const state = useQueueStore.getState()
+	let changed = false
+	const nextQueue = state.queue.map((t) => {
+		if (t.source !== 'bilibili') return t
+		const bt = t as BilibiliTrack
+		if (t.uniqueKey === targetKey || bt.bilibiliMetadata.bvid === bvid) {
+			if (bt.bilibiliMetadata.videoIsValid === false) return t
+			changed = true
+			return {
+				...bt,
+				bilibiliMetadata: {
+					...bt.bilibiliMetadata,
+					videoIsValid: false,
+				},
+			}
+		}
+		return t
+	})
+	if (changed) {
+		const nextCurrent =
+			state.currentIndex >= 0 && state.currentIndex < nextQueue.length
+				? nextQueue[state.currentIndex] ?? null
+				: state.currentTrack
+		useQueueStore.setState({ queue: nextQueue, currentTrack: nextCurrent })
+	}
+}
 
 /**
  * 强一致同步器：直接在 apps/desktop 侧通过 useQueueStore.setState 强制将目标分 P 写入当前播放位置
@@ -217,11 +295,16 @@ export function syncTrackToQueueStore(
 	}
 
 	// 1. 优先检查队列里是否已经有完全对应这一 P 的曲目 (例如“播放全部分 P”展开后的列表)
+	const externalSourceKey = freshTrack.bilibiliMetadata.externalSourceKey
 	const exactIdx = queue.findIndex((t) => {
 		if (t.uniqueKey === freshTrack.uniqueKey) return true
 		if (originalKey && t.uniqueKey === originalKey) return true
 		if (t.source === 'bilibili') {
 			const bt = t as BilibiliTrack
+			// 外部歌单曲目优先按 externalSourceKey 精准对齐，防止与同 bvid 其他外部歌曲混淆
+			if (externalSourceKey) {
+				return bt.bilibiliMetadata.externalSourceKey === externalSourceKey
+			}
 			if (bt.bilibiliMetadata.bvid === bvid) {
 				if (cid && String(bt.bilibiliMetadata.cid) === String(cid)) return true
 				if (pageIndex && Number(bt.bilibiliMetadata.pageIndex) === Number(pageIndex))
@@ -339,15 +422,17 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 			const bvid = biliTrack.bilibiliMetadata.bvid
 			let cid = biliTrack.bilibiliMetadata.cid
 			const explicitPageIndex = biliTrack.bilibiliMetadata.pageIndex
+			const isExternalBound = Boolean(biliTrack.bilibiliMetadata.externalSourceKey)
 
 			// 1.1 获取视频分 P 列表，识别多分 P 信息与当前目标 CID（优先命中内存缓存）
+			// 外部歌单曲目若已绑定明确 CID，直接跳过 getPageList 避免冗余请求，且绝不覆盖原曲名与 ext_ uniqueKey
 			let pages = biliTrack.bilibiliMetadata.pages
 			if ((!pages || pages.length === 0) && pageListCache.has(bvid)) {
 				pages = pageListCache.get(bvid)
 				biliTrack.bilibiliMetadata.pages = pages
 			}
 
-			if (!pages || pages.length === 0 || !cid) {
+			if (!cid || (!isExternalBound && (!pages || pages.length === 0))) {
 				const pageListRes = await bilibiliApi.getPageList({ bvid })
 				if (requestId !== latestPlayRequestId) return // 已被新切歌请求取代
 				if (pageListRes.isOk() && pageListRes.value.length > 0) {
@@ -361,51 +446,84 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 
 					const isMulti = pages.length > 1
 					// 核心修复：优先匹配显式传入的 cid 或 explicitPageIndex，绝不使用 || 1 短路回退到 P1！
-					const matchedByCid = cid !== null && cid !== undefined ? pages.find((p) => String(p.cid) === String(cid)) : undefined
-					const matchedByPage = explicitPageIndex !== undefined && explicitPageIndex !== null ? pages.find((p) => Number(p.page) === Number(explicitPageIndex)) : undefined
+					const matchedByCid =
+						cid !== null && cid !== undefined
+							? pages.find((p) => String(p.cid) === String(cid))
+							: undefined
+					const matchedByPage =
+						explicitPageIndex !== undefined && explicitPageIndex !== null
+							? pages.find((p) => Number(p.page) === Number(explicitPageIndex))
+							: undefined
 					const currentPage = matchedByCid || matchedByPage || pages[0]!
 
 					logMultipart('playTrackHelper', '分 P 列表动态解析匹配结果', {
 						inputCid: cid,
 						explicitPageIndex,
-						matchedByCid: matchedByCid ? { page: matchedByCid.page, cid: matchedByCid.cid, part: matchedByCid.part } : null,
-						matchedByPage: matchedByPage ? { page: matchedByPage.page, cid: matchedByPage.cid, part: matchedByPage.part } : null,
+						isExternalBound,
+						matchedByCid: matchedByCid
+							? { page: matchedByCid.page, cid: matchedByCid.cid, part: matchedByCid.part }
+							: null,
+						matchedByPage: matchedByPage
+							? { page: matchedByPage.page, cid: matchedByPage.cid, part: matchedByPage.part }
+							: null,
 						selectedPage: currentPage.page,
 						selectedPart: currentPage.part,
 					})
 
 					cid = currentPage.cid
-					const mainTitle = biliTrack.bilibiliMetadata.mainTrackTitle || biliTrack.title
-					const newTitle = isMulti && currentPage.part ? currentPage.part : biliTrack.title
-					const newDuration = currentPage.duration || biliTrack.duration
-					const newKey = isMulti ? `bilibili_${bvid}_${currentPage.page}` : biliTrack.uniqueKey
-
 					biliTrack.bilibiliMetadata.cid = cid
 					biliTrack.bilibiliMetadata.isMultiPage = isMulti
 					biliTrack.bilibiliMetadata.pageIndex = currentPage.page
 					biliTrack.bilibiliMetadata.pagePart = currentPage.part
 					biliTrack.bilibiliMetadata.pages = pages
-					biliTrack.bilibiliMetadata.mainTrackTitle = mainTitle
-					biliTrack.title = newTitle
-					biliTrack.duration = newDuration
-					biliTrack.uniqueKey = newKey
-					currentLoadingTrackKey = newKey
+
+					if (!isExternalBound) {
+						const mainTitle = biliTrack.bilibiliMetadata.mainTrackTitle || biliTrack.title
+						const newTitle = isMulti && currentPage.part ? currentPage.part : biliTrack.title
+						const newDuration = currentPage.duration || biliTrack.duration
+						const newKey = isMulti
+							? `bilibili_${bvid}_${currentPage.page}`
+							: biliTrack.uniqueKey
+
+						biliTrack.bilibiliMetadata.mainTrackTitle = mainTitle
+						biliTrack.title = newTitle
+						biliTrack.duration = newDuration
+						biliTrack.uniqueKey = newKey
+						currentLoadingTrackKey = newKey
+					} else if (!biliTrack.duration && currentPage.duration) {
+						biliTrack.duration = currentPage.duration
+					}
 				} else if (!cid) {
-					throw new Error('无法获取该视频的分 P CID 信息')
+					const errDetail = pageListRes.isErr() ? pageListRes.error.message : ''
+					throw new Error(
+						errDetail
+							? `无法获取该视频的分 P CID 信息: ${errDetail}`
+							: '无法获取该视频的分 P CID 信息',
+					)
 				}
-			} else {
+			} else if (!isExternalBound) {
 				const pages = biliTrack.bilibiliMetadata.pages ?? []
 				const isMulti = pages.length > 1 || Boolean(biliTrack.bilibiliMetadata.isMultiPage)
 				// 优先通过 cid 精确命中分 P，其次通过 explicitPageIndex
-				const matchedByCid = cid !== null && cid !== undefined ? pages.find((p) => String(p.cid) === String(cid)) : undefined
-				const matchedByPage = explicitPageIndex !== undefined && explicitPageIndex !== null ? pages.find((p) => Number(p.page) === Number(explicitPageIndex)) : undefined
+				const matchedByCid =
+					cid !== null && cid !== undefined
+						? pages.find((p) => String(p.cid) === String(cid))
+						: undefined
+				const matchedByPage =
+					explicitPageIndex !== undefined && explicitPageIndex !== null
+						? pages.find((p) => Number(p.page) === Number(explicitPageIndex))
+						: undefined
 				const matchedPage = matchedByCid || matchedByPage || pages[0]
 
 				logMultipart('playTrackHelper', '已有分 P 缓存匹配结果', {
 					inputCid: cid,
 					explicitPageIndex,
-					matchedByCid: matchedByCid ? { page: matchedByCid.page, cid: matchedByCid.cid, part: matchedByCid.part } : null,
-					matchedByPage: matchedByPage ? { page: matchedByPage.page, cid: matchedByPage.cid, part: matchedByPage.part } : null,
+					matchedByCid: matchedByCid
+						? { page: matchedByCid.page, cid: matchedByCid.cid, part: matchedByCid.part }
+						: null,
+					matchedByPage: matchedByPage
+						? { page: matchedByPage.page, cid: matchedByPage.cid, part: matchedByPage.part }
+						: null,
 					selectedPage: matchedPage?.page,
 					selectedPart: matchedPage?.part,
 				})
@@ -583,7 +701,8 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 
 			if (requestId !== latestPlayRequestId) return
 
-			// 6. 播放成功后再次同步包含音质规格的完整 biliTrack 到 Store
+			// 6. 播放成功后重置连续失效跳过计数并同步包含音质规格的完整 biliTrack 到 Store
+			consecutiveInvalidSkipCount = 0
 			logDebug('playTrackHelper', 'loadAndPlay 执行完毕，同步状态到 QueueStore 与 HistoryStore', {
 				title: biliTrack.title,
 				pageIndex: biliTrack.bilibiliMetadata.pageIndex,
@@ -593,7 +712,11 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 
 			// 7. 预加载相邻分 P 流与队列下一首：后台静默预热，彻底消除切歌等待
 			schedulePrefetchNextTrack()
-			if (biliTrack.bilibiliMetadata.pages && biliTrack.bilibiliMetadata.pages.length > 1) {
+			if (
+				!isExternalBound &&
+				biliTrack.bilibiliMetadata.pages &&
+				biliTrack.bilibiliMetadata.pages.length > 1
+			) {
 				const curPage = biliTrack.bilibiliMetadata.pageIndex || 1
 				const nextPart = biliTrack.bilibiliMetadata.pages.find((p) => Number(p.page) === Number(curPage + 1))
 				if (nextPart && nextPart.cid) {
@@ -623,25 +746,100 @@ export async function playTrackWithProxy(inputTrack: Track, forceReplay = false)
 			const proxy = await getProxyInfo()
 
 			let streamUrl = ''
+			let runtimeTrack: Track = inputTrack
 			if (proxy) {
 				streamUrl = `http://127.0.0.1:${proxy.port}/local_file?path=${encodeURIComponent(localPath)}&token=${encodeURIComponent(proxy.token)}`
+				if (localTrack.localMetadata?.hasCover) {
+					const coverUrl = buildLocalCoverUrl(proxy, localPath)
+					if (coverUrl) {
+						runtimeTrack = {
+							...inputTrack,
+							coverUrl,
+						}
+					}
+				}
 			} else {
 				// 兜底使用 file:/// 路径
 				streamUrl = localPath.startsWith('file://') ? localPath : `file:///${localPath.replace(/\\/g, '/')}`
 			}
 
-			desktopAudioEngine.setActiveTrack(inputTrack)
-			await desktopAudioEngine.loadAndPlay(inputTrack, streamUrl, 0)
+			desktopAudioEngine.setActiveTrack(runtimeTrack)
+			await desktopAudioEngine.loadAndPlay(runtimeTrack, streamUrl, 0)
 
 			if (requestId === latestPlayRequestId) {
+				consecutiveInvalidSkipCount = 0
 				window.dispatchEvent(
-					new CustomEvent('bbplayer:track-updated', { detail: inputTrack }),
+					new CustomEvent('bbplayer:track-updated', { detail: runtimeTrack }),
 				)
-				useHistoryStore.getState().addRecord(inputTrack)
+				useHistoryStore.getState().addRecord(runtimeTrack)
 			}
 		}
 	} catch (err: any) {
+		const errMsg = err?.message || String(err || '未知播放错误')
 		logError('playTrackHelper', `播放音轨发生异常: "${inputTrack.title}" (${(inputTrack as any)?.bilibiliMetadata?.bvid || inputTrack.uniqueKey})`, err)
+
+		if (
+			requestId === latestPlayRequestId &&
+			inputTrack.source === 'bilibili' &&
+			isInvalidBilibiliMediaError(err)
+		) {
+			const bt = inputTrack as BilibiliTrack
+			const bvid = bt.bilibiliMetadata.bvid
+			markQueueTrackInvalid(inputTrack.uniqueKey, bvid)
+
+			if (bt.bilibiliMetadata.externalSourceKey) {
+				useExternalMusicStore
+					.getState()
+					.markBindingInvalid(bt.bilibiliMetadata.externalSourceKey, errMsg)
+			}
+
+			const qState = useQueueStore.getState()
+			let skippedToTrack: Track | null = null
+			if (
+				qState.queue.length > 1 &&
+				consecutiveInvalidSkipCount < MAX_CONSECUTIVE_INVALID_SKIPS
+			) {
+				consecutiveInvalidSkipCount += 1
+				// 查找队列中下一首未被标记失效的曲目
+				for (let step = 0; step < Math.min(qState.queue.length, 5); step++) {
+					const candidate = useQueueStore.getState().next(true)
+					if (!candidate || candidate.uniqueKey === inputTrack.uniqueKey) {
+						break
+					}
+					const isCandInvalid =
+						candidate.source === 'bilibili' &&
+						(candidate as BilibiliTrack).bilibiliMetadata.videoIsValid === false
+					if (!isCandInvalid) {
+						skippedToTrack = candidate
+						break
+					}
+				}
+			} else {
+				consecutiveInvalidSkipCount = 0
+			}
+
+			if (typeof window !== 'undefined') {
+				window.dispatchEvent(
+					new CustomEvent('bbplayer:track-invalid', {
+						detail: {
+							track: inputTrack,
+							reason: errMsg,
+							autoSkipped: Boolean(skippedToTrack),
+							nextTrackTitle: skippedToTrack?.title,
+						},
+					}),
+				)
+			}
+
+			if (skippedToTrack) {
+				const targetNext = skippedToTrack
+				setTimeout(() => {
+					playTrackWithProxy(targetNext, true).catch(() => {})
+				}, 180)
+				return
+			}
+		}
+
 		throw err
 	} finally {
 		currentLoadingTrackKey = null

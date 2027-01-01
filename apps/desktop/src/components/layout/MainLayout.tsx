@@ -165,6 +165,7 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
 					onOpenLoginModal={onOpenLoginModal}
 				/>
 				<main
+					data-main-scroll-container="true"
 					className="flex-1 h-full min-w-0 overflow-y-auto relative rounded-2xl border border-white/[0.08] shadow-[inset_0_1px_0_0_rgba(255,255,255,0.06)] px-7 py-6 transition-all duration-300"
 					style={{
 						backgroundColor: customBgUrl

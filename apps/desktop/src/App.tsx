@@ -36,6 +36,7 @@ import { LocalMusicView } from './components/views/LocalMusicView'
 import { SettingsView } from './components/views/SettingsView'
 import { initDesktopDatabase } from './db/desktopDb'
 import { loginQrService } from './services/loginQrService'
+import { checkLatestGithubRelease } from './services/updateCheckService'
 import {
 	useQueueStore,
 	useCurrentTrack,
@@ -84,6 +85,12 @@ export const App: React.FC = () => {
 		)
 	})
 	const [debugError, setDebugError] = useState<{ module: string; message: string; error?: string } | null>(null)
+	const [invalidTrackNotice, setInvalidTrackNotice] = useState<{
+		title: string
+		reason: string
+		autoSkipped: boolean
+		nextTrackTitle?: string
+	} | null>(null)
 	const [customExportDir, setCustomExportDir] = useState<string>(
 		() => localStorage.getItem('bili_player_export_dir') || '',
 	)
@@ -145,8 +152,35 @@ export const App: React.FC = () => {
 		const handleDebugError = (e: any) => {
 			setDebugError(e.detail)
 		}
+		let noticeTimer: ReturnType<typeof setTimeout> | null = null
+		const handleTrackInvalid = (e: Event) => {
+			const detail = (
+				e as CustomEvent<{
+					track?: Track
+					reason?: string
+					autoSkipped?: boolean
+					nextTrackTitle?: string
+				}>
+			).detail
+			if (!detail?.track) return
+			setInvalidTrackNotice({
+				title: detail.track.title,
+				reason: detail.reason || 'B 站原稿件已失效',
+				autoSkipped: Boolean(detail.autoSkipped),
+				nextTrackTitle: detail.nextTrackTitle,
+			})
+			if (noticeTimer) clearTimeout(noticeTimer)
+			noticeTimer = setTimeout(() => {
+				setInvalidTrackNotice(null)
+			}, 5000)
+		}
 		window.addEventListener('bbplayer:debug-error', handleDebugError)
-		return () => window.removeEventListener('bbplayer:debug-error', handleDebugError)
+		window.addEventListener('bbplayer:track-invalid', handleTrackInvalid)
+		return () => {
+			window.removeEventListener('bbplayer:debug-error', handleDebugError)
+			window.removeEventListener('bbplayer:track-invalid', handleTrackInvalid)
+			if (noticeTimer) clearTimeout(noticeTimer)
+		}
 	}, [])
 	const [featuredTracks, setFeaturedTracks] = useState<Track[]>([
 		{
@@ -327,6 +361,17 @@ export const App: React.FC = () => {
 				}
 			}
 		} catch {}
+
+		// 同步用户持久化的自定义 FFmpeg 路径到 Rust 导出模块
+		try {
+			const savedFfmpegPath = localStorage.getItem('bbplayer_ffmpeg_path')
+			if (savedFfmpegPath && savedFfmpegPath.trim()) {
+				invoke('set_ffmpeg_path', { path: savedFfmpegPath.trim() }).catch(() => {})
+			}
+		} catch {}
+
+		// 启动后低频静默检查一次 GitHub Release 更新（带 6 小时本地缓存防频繁请求）
+		checkLatestGithubRelease(false).catch(() => {})
 
 		if (!useAuthStore.getState().isLoggedIn) {
 			loginQrService.getOrFetch().catch(() => {})
@@ -749,7 +794,9 @@ export const App: React.FC = () => {
 
 		const bili =
 			activeTrack.source === 'bilibili' ? (activeTrack as any) : null
+		const isExternalBound = Boolean(bili?.bilibiliMetadata?.externalSourceKey)
 		const displayTitle =
+			!isExternalBound &&
 			bili?.bilibiliMetadata?.isMultiPage &&
 			(bili.bilibiliMetadata.pagePart || bili.bilibiliMetadata.pageIndex)
 				? `[P${bili.bilibiliMetadata.pageIndex || 1}] ${
@@ -1030,6 +1077,33 @@ export const App: React.FC = () => {
 					</div>
 				)}
 			</MainLayout>
+
+			{/* Invalid Bilibili Track Auto-Skip Notice Toast */}
+			{invalidTrackNotice && (
+				<div className="fixed bottom-28 right-6 z-50 max-w-sm bg-amber-950/95 text-amber-100 border border-amber-500/40 rounded-xl px-4 py-3 shadow-2xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-2 text-xs space-y-1">
+					<div className="flex items-center justify-between gap-2">
+						<span className="font-bold text-amber-300 truncate">
+							音源稿件已失效：{invalidTrackNotice.title}
+						</span>
+						<button
+							type="button"
+							onClick={() => setInvalidTrackNotice(null)}
+							className="text-amber-300/70 hover:text-white shrink-0"
+						>
+							×
+						</button>
+					</div>
+					<p className="text-[11px] text-amber-100/80 leading-relaxed">
+						{invalidTrackNotice.autoSkipped
+							? `已自动标记失效并切换至下一首${
+									invalidTrackNotice.nextTrackTitle
+										? `：${invalidTrackNotice.nextTrackTitle}`
+										: ''
+								}`
+							: '已标记为失效稿件，请在歌单中重新绑定或更换音源'}
+					</p>
+				</div>
+			)}
 
 			{/* Debug Mode Audio Error Notification Toast */}
 			{debugError && (

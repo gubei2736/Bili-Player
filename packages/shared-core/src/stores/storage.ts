@@ -32,3 +32,21 @@ export function setDefaultStateStorage(storage: StateStorage): void {
 export function getDefaultStateStorage(): StateStorage {
 	return defaultStateStorage
 }
+
+export interface SecureCredentialStorage {
+	getSecret: (key: string) => Promise<string | null>
+	setSecret: (key: string, value: string) => Promise<void>
+	deleteSecret: (key: string) => Promise<void>
+}
+
+let defaultSecureCredentialStorage: SecureCredentialStorage | null = null
+
+export function setSecureCredentialStorage(
+	storage: SecureCredentialStorage | null,
+): void {
+	defaultSecureCredentialStorage = storage
+}
+
+export function getSecureCredentialStorage(): SecureCredentialStorage | null {
+	return defaultSecureCredentialStorage
+}

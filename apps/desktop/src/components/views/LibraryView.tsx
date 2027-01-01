@@ -38,8 +38,9 @@ import {
 } from '@bbplayer/shared-core'
 import { playTrackWithProxy } from '../../audio/playTrackHelper'
 import { openExternalUrl } from '../../utils/openUrl'
-import { formatDuration } from '../../utils/formatters'
+import { formatDuration, toThumbnailUrl } from '../../utils/formatters'
 import { pickAndScanLocalTracks } from '../../utils/localMusicScanner'
+import { VirtualTrackList } from '../common/VirtualTrackList'
 import { EditPlaylistModal } from '../modals/EditPlaylistModal'
 import { ReplaceTrackModal } from '../modals/ReplaceTrackModal'
 
@@ -537,8 +538,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 								)}
 
 							<div className="rounded-xl border border-white/5 overflow-hidden bg-white/[0.01]">
-								<div className="divide-y divide-white/5">
-									{filteredTracks.map((track, idx) => {
+								<VirtualTrackList
+									items={filteredTracks}
+									estimateSize={60}
+									getItemKey={(track, idx) => track.uniqueKey || idx}
+									rowClassName="border-b border-white/5 last:border-b-0"
+									renderItem={(track, idx) => {
 										const bvid =
 											(track as any).bilibiliMetadata?.bvid || (track as any).bvid
 										const isLocal =
@@ -558,8 +563,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
 										return (
 											<div
-												key={track.uniqueKey || idx}
-												style={{ contentVisibility: 'auto', containIntrinsicSize: '0 60px' }}
 												draggable={!trackSearchKeyword.trim() && !activeFolderId}
 												onDragStart={(e) => {
 													if (trackSearchKeyword.trim() || activeFolderId) return
@@ -614,7 +617,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 													<div className="w-9 h-9 rounded-lg bg-black/40 overflow-hidden flex-shrink-0 relative group/cover flex items-center justify-center">
 														{track.coverUrl ? (
 															<img
-																src={track.coverUrl}
+																src={toThumbnailUrl(track.coverUrl, 120)}
 																alt=""
 																loading="lazy"
 																decoding="async"
@@ -731,8 +734,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 												</div>
 											</div>
 										)
-									})}
-								</div>
+									}}
+								/>
 							</div>
 						</div>
 					)}

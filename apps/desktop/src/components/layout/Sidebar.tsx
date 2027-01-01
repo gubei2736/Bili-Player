@@ -20,6 +20,10 @@ import {
 import { useAuthStore, useSkinStore, useQueueStore } from '@bbplayer/shared-core'
 import { loginQrService } from '../../services/loginQrService'
 import { desktopAudioEngine } from '../../audio/DesktopAudioEngine'
+import {
+	getCachedUpdateInfo,
+	type ReleaseUpdateInfo,
+} from '../../services/updateCheckService'
 
 export type NavTab =
 	| 'explore'
@@ -50,6 +54,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
 	const uiBlur = useSkinStore((s) => s.uiBlur ?? 16)
 	const uiOpacity = useSkinStore((s) => s.uiOpacity ?? 0.35)
 	const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
+	const [hasReleaseUpdate, setHasReleaseUpdate] = useState<boolean>(() =>
+		Boolean(getCachedUpdateInfo()?.hasUpdate),
+	)
+
+	useEffect(() => {
+		const handleUpdateInfo = (e: Event) => {
+			const info = (e as CustomEvent<ReleaseUpdateInfo>).detail
+			if (info) {
+				setHasReleaseUpdate(Boolean(info.hasUpdate))
+			}
+		}
+		window.addEventListener('bbplayer:update-info-change', handleUpdateInfo)
+		return () => {
+			window.removeEventListener('bbplayer:update-info-change', handleUpdateInfo)
+		}
+	}, [])
 
 	const [showExplore, setShowExplore] = useState<boolean>(() => {
 		try {
@@ -152,6 +172,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
 				>
 					{item.label}
 				</span>
+				{item.id === 'settings' && hasReleaseUpdate && (
+					<span
+						title="发现新版本，前往偏好设置查看更新"
+						className="ml-auto px-1.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-[9px] font-mono font-bold text-emerald-300 shrink-0"
+					>
+						NEW
+					</span>
+				)}
 			</button>
 		)
 	}

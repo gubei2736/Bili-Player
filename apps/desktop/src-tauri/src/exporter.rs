@@ -4,9 +4,24 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
+
+static CUSTOM_FFMPEG_PATH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn get_custom_ffmpeg_store() -> &'static Mutex<Option<String>> {
+    CUSTOM_FFMPEG_PATH.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct FfmpegStatus {
+    pub available: bool,
+    pub resolved_path: Option<String>,
+    pub version: Option<String>,
+    pub custom_path: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ExportTrackParams {
@@ -33,32 +48,140 @@ pub struct ExportResult {
     pub file_size: u64,
 }
 
-fn find_ffmpeg() -> Option<PathBuf> {
-    let mut check_cmd = std::process::Command::new("ffmpeg");
+fn extract_ffmpeg_version_line(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    text.lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(120).collect())
+}
+
+fn probe_ffmpeg_binary(candidate: &Path) -> Option<String> {
+    let mut check_cmd = std::process::Command::new(candidate);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         check_cmd.creation_flags(0x08000000);
     }
-    if let Ok(output) = check_cmd.arg("-version").output() {
-        if output.status.success() {
-            return Some(PathBuf::from("ffmpeg"));
+    let output = check_cmd.arg("-version").output().ok()?;
+    if output.status.success() {
+        Some(
+            extract_ffmpeg_version_line(&output.stdout)
+                .unwrap_or_else(|| "ffmpeg available".to_string()),
+        )
+    } else {
+        None
+    }
+}
+
+fn resolve_ffmpeg_with_version() -> (Option<PathBuf>, Option<String>) {
+    // 1. 优先使用用户在设置页显式配置的 FFmpeg 可执行路径
+    if let Ok(guard) = get_custom_ffmpeg_store().lock() {
+        if let Some(ref raw) = *guard {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    if let Some(ver) = probe_ffmpeg_binary(&p) {
+                        return (Some(p), Some(ver));
+                    }
+                }
+            }
         }
     }
 
-    let common_paths = [
-        r"D:\Public_Environment\FFmpeg\bin\ffmpeg.exe",
-        r"C:\Public_Environment\FFmpeg\bin\ffmpeg.exe",
-        r"C:\Program Files\FFmpeg\bin\ffmpeg.exe",
-    ];
-    for p in &common_paths {
-        let path = PathBuf::from(p);
-        if path.exists() {
-            return Some(path);
+    // 2. 其次检查环境变量 FFMPEG_BINARY（支持外部工具链注入，不硬编码个人目录）
+    if let Ok(env_bin) = std::env::var("FFMPEG_BINARY") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                if let Some(ver) = probe_ffmpeg_binary(&p) {
+                    return (Some(p), Some(ver));
+                }
+            }
         }
     }
 
-    None
+    // 3. 回退系统 PATH 中的 ffmpeg
+    let system_ffmpeg = PathBuf::from("ffmpeg");
+    if let Some(ver) = probe_ffmpeg_binary(&system_ffmpeg) {
+        return (Some(system_ffmpeg), Some(ver));
+    }
+
+    (None, None)
+}
+
+fn find_ffmpeg() -> Option<PathBuf> {
+    resolve_ffmpeg_with_version().0
+}
+
+#[tauri::command]
+pub async fn get_ffmpeg_status() -> FfmpegStatus {
+    tokio::task::spawn_blocking(|| {
+        let custom_path = get_custom_ffmpeg_store()
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let (resolved, version) = resolve_ffmpeg_with_version();
+        FfmpegStatus {
+            available: resolved.is_some(),
+            resolved_path: resolved.map(|p| p.to_string_lossy().to_string()),
+            version,
+            custom_path,
+        }
+    })
+    .await
+    .unwrap_or(FfmpegStatus {
+        available: false,
+        resolved_path: None,
+        version: None,
+        custom_path: None,
+    })
+}
+
+#[tauri::command]
+pub async fn set_ffmpeg_path(path: Option<String>) -> Result<FfmpegStatus, String> {
+    let cleaned = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    if let Some(ref p_str) = cleaned {
+        let candidate = PathBuf::from(p_str);
+        if !candidate.is_file() {
+            return Err("指定的 FFmpeg 可执行文件不存在".to_string());
+        }
+        let check_path = candidate.clone();
+        let valid = tokio::task::spawn_blocking(move || probe_ffmpeg_binary(&check_path))
+            .await
+            .map_err(|e| format!("检测 FFmpeg 异常: {}", e))?;
+        if valid.is_none() {
+            return Err("指定文件无法正常执行 ffmpeg -version，请确认选择的是正确的 FFmpeg 程序".to_string());
+        }
+    }
+
+    if let Ok(mut guard) = get_custom_ffmpeg_store().lock() {
+        *guard = cleaned;
+    }
+
+    Ok(get_ffmpeg_status().await)
+}
+
+#[tauri::command]
+pub async fn pick_ffmpeg_binary(default_path: Option<String>) -> Result<Option<String>, String> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("选择 FFmpeg 可执行文件");
+    #[cfg(target_os = "windows")]
+    {
+        dialog = dialog.add_filter("FFmpeg 可执行文件 (*.exe)", &["exe"]);
+    }
+    if let Some(ref raw) = default_path {
+        let p = Path::new(raw.trim());
+        if let Some(dir) = if p.is_file() { p.parent() } else { Some(p) } {
+            if dir.exists() {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+    }
+    let file = dialog.pick_file().await;
+    Ok(file.map(|f| f.path().to_string_lossy().to_string()))
 }
 
 fn is_path_in_audio_cache(app: &tauri::AppHandle, candidate: &Path) -> bool {
@@ -443,5 +566,20 @@ pub fn open_folder_in_explorer(folder_path: String) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("打开目录失败: {}", e))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_ffmpeg_version_line() {
+        let sample = b"ffmpeg version 7.1-full_build Copyright (c) 2000-2024 the FFmpeg developers\nbuilt with gcc 14\n";
+        assert_eq!(
+            extract_ffmpeg_version_line(sample).as_deref(),
+            Some("ffmpeg version 7.1-full_build Copyright (c) 2000-2024 the FFmpeg developers")
+        );
+        assert_eq!(extract_ffmpeg_version_line(b"   \n"), None);
     }
 }

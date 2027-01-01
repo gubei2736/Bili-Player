@@ -533,6 +533,39 @@ async fn local_file_handler(
     serve_cached_file(authorized_path, &headers).await
 }
 
+async fn local_cover_handler(
+    headers: HeaderMap,
+    Query(params): Query<LocalFileParams>,
+) -> Result<Response, (StatusCode, String)> {
+    verify_proxy_token(params.token.as_deref())?;
+
+    let raw_path = std::path::PathBuf::from(&params.path);
+    let Some(authorized_path) = crate::local_scanner::is_path_authorized_audio(&raw_path) else {
+        return Err((StatusCode::FORBIDDEN, "未授权或非受支持的本地音频路径".to_string()));
+    };
+
+    let cover_opt = tokio::task::spawn_blocking(move || {
+        crate::local_scanner::read_local_audio_cover(&authorized_path)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let Some((bytes, mime)) = cover_opt else {
+        return Err((StatusCode::NOT_FOUND, "该本地音频不含内嵌封面".to_string()));
+    };
+
+    apply_cors_headers(
+        &headers,
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CACHE_CONTROL, "private, max-age=86400")
+            .header(header::CONTENT_LENGTH, bytes.len().to_string()),
+    )
+    .body(Body::from(bytes))
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 async fn proxy_handler(
     State(state): State<Arc<ProxyState>>,
     headers: HeaderMap,
@@ -849,6 +882,7 @@ pub async fn start_proxy_server(
     let app = Router::new()
         .route("/proxy", get(proxy_handler).options(options_handler))
         .route("/local_file", get(local_file_handler).options(options_handler))
+        .route("/local_cover", get(local_cover_handler).options(options_handler))
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;

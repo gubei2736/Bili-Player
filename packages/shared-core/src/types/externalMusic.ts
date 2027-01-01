@@ -47,4 +47,6 @@ export interface ExternalTrackBiliBinding {
 	biliDuration: number
 	biliCoverUrl?: string
 	boundAt: number
+	invalid?: boolean
+	invalidReason?: string
 }

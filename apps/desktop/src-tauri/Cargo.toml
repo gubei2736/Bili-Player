@@ -30,5 +30,6 @@ axum = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 tower-http = { version = "0.5", features = ["cors"] }
 mp4ameta = "0.11"
+lofty = "0.21"
 log = "0.4"
 rfd = "0.15"

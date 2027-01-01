@@ -12,8 +12,14 @@ import {
 } from '../api/qqmusic/auth'
 import {
 	buildBilibiliTrackFromExternal,
+	useExternalBindingsStore,
 	useExternalMusicStore,
 } from '../stores/useExternalMusicStore'
+import { useAuthStore } from '../stores/useAuthStore'
+import {
+	setSecureCredentialStorage,
+	type SecureCredentialStorage,
+} from '../stores/storage'
 
 test('parseSetCookiePairs 正确解析含日期逗号与换行分隔的 Set-Cookie', () => {
 	const raw = [
@@ -157,4 +163,93 @@ test('useExternalMusicStore 刷新歌单与退出重登均完整保留音源绑�
 	assert.equal(useExternalMusicStore.getState().getBinding(sourceKey)?.bvid, 'BV1999999999')
 	store.removeBinding(sourceKey)
 	assert.equal(useExternalMusicStore.getState().getBinding(sourceKey), undefined)
+})
+
+test('markBindingInvalid 与重新绑定状态恢复正确，且独立存于 useExternalBindingsStore', () => {
+	const key = 'qqmusic:0039MnYb0qxYhV'
+	useExternalBindingsStore.getState().setBinding(key, {
+		sourceKey: key,
+		bvid: 'BV1deadbeef1',
+		cid: 2026,
+		biliTitle: '失效测试稿件',
+		biliAuthor: '测试UP',
+		biliDuration: 200,
+		boundAt: 3000,
+	})
+
+	useExternalMusicStore.getState().markBindingInvalid(key, '稿件不可见 (-404)')
+	const invalidBinding = useExternalBindingsStore.getState().getBinding(key)
+	assert.equal(invalidBinding?.invalid, true)
+	assert.equal(invalidBinding?.invalidReason, '稿件不可见 (-404)')
+
+	const builtInvalid = buildBilibiliTrackFromExternal(
+		{
+			sourceKey: key,
+			platform: 'qqmusic',
+			remoteId: '0039MnYb0qxYhV',
+			title: '晴天',
+			artist: '周杰伦',
+			artists: ['周杰伦'],
+			duration: 269,
+		},
+		invalidBinding!,
+	)
+	assert.equal(builtInvalid.bilibiliMetadata.videoIsValid, false)
+
+	// 重新绑定后自动清除失效状态
+	useExternalBindingsStore.getState().setBinding(key, {
+		sourceKey: key,
+		bvid: 'BV1newvalid22',
+		cid: 9999,
+		biliTitle: '晴天 无损版',
+		biliAuthor: '官方UP',
+		biliDuration: 269,
+		boundAt: 4000,
+	})
+	const restored = useExternalBindingsStore.getState().getBinding(key)
+	assert.equal(restored?.invalid, false)
+	assert.equal(restored?.invalidReason, undefined)
+
+	useExternalBindingsStore.getState().removeBinding(key)
+})
+
+test('启用 SecureCredentialStorage 后登录态 Cookie 写入安全凭据库并在退出时清除', async () => {
+	const vault = new Map<string, string>()
+	const mockSecureStorage: SecureCredentialStorage = {
+		getSecret: async (k) => vault.get(k) ?? null,
+		setSecret: async (k, v) => {
+			vault.set(k, v)
+		},
+		deleteSecret: async (k) => {
+			vault.delete(k)
+		},
+	}
+
+	setSecureCredentialStorage(mockSecureStorage)
+	try {
+		useAuthStore.getState().setCookie({
+			SESSDATA: 'secret_sessdata_value',
+			bili_jct: 'secret_csrf_value',
+		})
+		await new Promise((r) => setTimeout(r, 10))
+		assert.ok(vault.get('bilibili_auth_cookie')?.includes('secret_sessdata_value'))
+
+		useExternalMusicStore.getState().setAccount('netease', {
+			platform: 'netease',
+			uid: '9527',
+			nickname: '测试用户',
+			cookie: 'MUSIC_U=secret_netease_token',
+			updatedAt: Date.now(),
+		})
+		await new Promise((r) => setTimeout(r, 10))
+		assert.ok(vault.get('external_cookie_netease')?.includes('secret_netease_token'))
+
+		useAuthStore.getState().logout()
+		useExternalMusicStore.getState().logoutPlatform('netease')
+		await new Promise((r) => setTimeout(r, 10))
+		assert.equal(vault.has('bilibili_auth_cookie'), false)
+		assert.equal(vault.has('external_cookie_netease'), false)
+	} finally {
+		setSecureCredentialStorage(null)
+	}
 })

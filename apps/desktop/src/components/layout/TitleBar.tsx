@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { BiliPlayerLogo } from '../common/BiliPlayerLogo'
 import { useTauriEvent } from '../../hooks/useTauriEvent'
+import { flushDesktopSqliteStorage } from '../../db/desktopDb'
 
 export type SearchMode = 'video' | 'up'
 
@@ -72,6 +73,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 				localStorage.getItem('bbplayer_close_action') ||
 				'tray'
 			if (action === 'exit') {
+				await flushDesktopSqliteStorage().catch(() => {})
 				const { invoke } = await import('@tauri-apps/api/core')
 				await invoke('exit_app')
 			} else {

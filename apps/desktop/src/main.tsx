@@ -1,8 +1,16 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { setDefaultHttpClient, setDefaultStateStorage } from '@bbplayer/shared-core'
+import {
+	setDefaultHttpClient,
+	setDefaultStateStorage,
+	setSecureCredentialStorage,
+} from '@bbplayer/shared-core'
 import { DesktopTauriHttpClient } from './api/desktopHttpClient'
-import { createDesktopSqliteStateStorage, initDesktopDatabase } from './db/desktopDb'
+import {
+	createDesktopSqliteStateStorage,
+	initDesktopDatabase,
+} from './db/desktopDb'
+import { createDesktopSecureCredentialStorage } from './services/secureCredentialService'
 import { logError } from './utils/debugLogger'
 import './styles/globals.css'
 
@@ -168,11 +176,19 @@ async function bootstrap(): Promise<void> {
 		return
 	}
 
-	// 主窗口在导入 App 及 Zustand stores 前绑定 SQLite 异步持久化存储
+	// 主窗口在导入 App 及 Zustand stores 前绑定 SQLite 异步持久化与系统安全凭据库
 	setDefaultStateStorage(createDesktopSqliteStateStorage())
+	setSecureCredentialStorage(createDesktopSecureCredentialStorage())
 	initDesktopDatabase().catch((err) => {
 		console.warn('[Bootstrap] SQLite 初始化提示:', err)
 	})
+
+	// 优先并行从安全凭据库解密登录态 Cookie（确保首屏 B 站与外部歌单请求携带正确鉴权）
+	const { useAuthStore, useExternalMusicStore } = await import('@bbplayer/shared-core')
+	await Promise.allSettled([
+		useAuthStore.getState().hydrateAuthSecret(),
+		useExternalMusicStore.getState().hydrateAccountSecrets(),
+	])
 
 	const { default: App } = await import('./App')
 	root.render(

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import {
 	HardDrive,
@@ -28,9 +28,14 @@ import {
 	type PlaylistFolder,
 	type LocalPlaylist,
 } from '@bbplayer/shared-core'
-import { playTrackWithProxy } from '../../audio/playTrackHelper'
+import {
+	playTrackWithProxy,
+	getStreamProxyInfo,
+	buildLocalCoverUrl,
+} from '../../audio/playTrackHelper'
 import { formatDuration, getFileExtension } from '../../utils/formatters'
 import { pickAndScanLocalTracks } from '../../utils/localMusicScanner'
+import { VirtualTrackList } from '../common/VirtualTrackList'
 
 export const LocalMusicView: React.FC = () => {
 	const {
@@ -70,6 +75,13 @@ export const LocalMusicView: React.FC = () => {
 	// Drag & drop reorder states
 	const [draggedIndex, setDraggedIndex] = useState<number | null>(null)
 	const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
+	const [proxyInfo, setProxyInfo] = useState<{ port: number; token: string } | null>(null)
+
+	useEffect(() => {
+		getStreamProxyInfo()
+			.then((info) => setProxyInfo(info))
+			.catch(() => {})
+	}, [])
 
 	const { setQueue } = useQueueStore()
 
@@ -373,11 +385,21 @@ export const LocalMusicView: React.FC = () => {
 					)}
 
 					<div className="rounded-xl border border-white/5 overflow-hidden bg-white/[0.01]">
-						<div className="divide-y divide-white/5">
-							{filteredTracks.map((track, idx) => {
+						<VirtualTrackList
+							items={filteredTracks}
+							estimateSize={58}
+							getItemKey={(track, idx) => track.uniqueKey || idx}
+							rowClassName="border-b border-white/5 last:border-b-0"
+							renderItem={(track, idx) => {
 								const currentFolderId = localPlaylist.trackFolderMap?.[track.uniqueKey]
 								const currentFolder = localPlaylist.folders?.find((f) => f.id === currentFolderId)
-								const localPath = (track as any)?.localMetadata?.localPath
+								const localMeta = (track as any)?.localMetadata
+								const localPath = localMeta?.localPath
+								const localAlbum = localMeta?.album
+								const localCoverUrl =
+									localMeta?.hasCover && localPath
+										? buildLocalCoverUrl(proxyInfo, localPath)
+										: null
 								const format = getFileExtension(localPath)
 
 								const isBeingDragged = draggedIndex === idx
@@ -385,8 +407,6 @@ export const LocalMusicView: React.FC = () => {
 
 								return (
 									<div
-										key={track.uniqueKey || idx}
-										style={{ contentVisibility: 'auto', containIntrinsicSize: '0 58px' }}
 										draggable={!searchKeyword.trim() && !activeFolderId}
 										onDragStart={(e) => {
 											if (searchKeyword.trim() || activeFolderId) return
@@ -419,11 +439,11 @@ export const LocalMusicView: React.FC = () => {
 													: 'hover:bg-white/[0.04]'
 										}`}
 									>
-										{/* Left: Index / Drag handle & Title */}
+										{/* Left: Index / Drag handle, Cover & Title */}
 										<div className="flex items-center gap-3 overflow-hidden flex-1 mr-4">
 											{!searchKeyword.trim() && !activeFolderId ? (
 												<div
-													className="w-5 text-center text-xs text-muted-foreground cursor-grab active:cursor-grabbing flex items-center justify-center"
+													className="w-5 text-center text-xs text-muted-foreground cursor-grab active:cursor-grabbing flex items-center justify-center shrink-0"
 													title="拖拽排序"
 												>
 													<GripVertical className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-opacity" />
@@ -432,10 +452,27 @@ export const LocalMusicView: React.FC = () => {
 													</span>
 												</div>
 											) : (
-												<span className="w-5 text-center font-mono text-[11px] text-muted-foreground/60">
+												<span className="w-5 text-center font-mono text-[11px] text-muted-foreground/60 shrink-0">
 													{idx + 1}
 												</span>
 											)}
+
+											<div className="w-9 h-9 rounded-lg bg-black/40 border border-white/10 overflow-hidden flex-shrink-0 flex items-center justify-center">
+												{localCoverUrl ? (
+													<img
+														src={localCoverUrl}
+														alt=""
+														loading="lazy"
+														decoding="async"
+														className="w-full h-full object-cover"
+														onError={(e) => {
+															;(e.currentTarget as HTMLImageElement).style.display = 'none'
+														}}
+													/>
+												) : (
+													<Music className="w-4 h-4 text-[#00AEEC]/60" />
+												)}
+											</div>
 
 											<div className="overflow-hidden space-y-0.5">
 												<div className="flex items-center gap-2">
@@ -445,11 +482,11 @@ export const LocalMusicView: React.FC = () => {
 													>
 														{track.title}
 													</p>
-													<span className="text-[9px] px-1.5 py-0.2 rounded font-mono font-medium bg-[#00AEEC]/15 text-[#00AEEC] border border-[#00AEEC]/25">
+													<span className="text-[9px] px-1.5 py-0.2 rounded font-mono font-medium bg-[#00AEEC]/15 text-[#00AEEC] border border-[#00AEEC]/25 shrink-0">
 														{format}
 													</span>
 													{currentFolder && (
-														<span className="text-[10px] px-1.5 py-0.2 rounded-md bg-white/5 text-muted-foreground border border-white/5 flex items-center gap-1">
+														<span className="text-[10px] px-1.5 py-0.2 rounded-md bg-white/5 text-muted-foreground border border-white/5 flex items-center gap-1 shrink-0">
 															<Folder className="w-2.5 h-2.5 text-sky-400" />
 															<span>{currentFolder.name}</span>
 														</span>
@@ -457,6 +494,9 @@ export const LocalMusicView: React.FC = () => {
 												</div>
 												<p className="text-[11px] text-muted-foreground truncate">
 													{track.artist?.name || '未知歌手'}
+													{localAlbum && (
+														<span className="opacity-75"> · {localAlbum}</span>
+													)}
 													{localPath && (
 														<span className="ml-2 font-mono text-[10px] opacity-40">
 															{localPath}
@@ -495,13 +535,13 @@ export const LocalMusicView: React.FC = () => {
 											</div>
 
 											<span className="text-[11px] font-mono text-muted-foreground w-12 text-right">
-												{formatDuration(track.duration)}
+												{track.duration > 0 ? formatDuration(track.duration) : '--:--'}
 											</span>
 										</div>
 									</div>
 								)
-							})}
-						</div>
+							}}
+						/>
 					</div>
 				</div>
 			)}

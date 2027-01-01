@@ -28,7 +28,9 @@ import {
 	type BilibiliTrack,
 } from '@bbplayer/shared-core'
 import { convertFavoriteItemToTrack, formatDuration } from '../../utils/trackConverter'
+import { toThumbnailUrl } from '../../utils/formatters'
 import { playTrackWithProxy } from '../../audio/playTrackHelper'
+import { VirtualTrackList } from '../common/VirtualTrackList'
 import {
 	getHiddenFavoriteIds,
 	toggleHideFavorite,
@@ -504,13 +506,15 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
 						<span className="col-span-2 text-right">时长 / 操作</span>
 					</div>
 
-					<div className="divide-y divide-white/[0.03]">
-						{filteredTracks.map((track, idx) => {
+					<VirtualTrackList
+						items={filteredTracks}
+						estimateSize={56}
+						getItemKey={(track) => track.uniqueKey}
+						rowClassName="border-b border-white/[0.03] last:border-b-0"
+						renderItem={(track, idx) => {
 							const isCurrentPlaying = currentTrack?.uniqueKey === track.uniqueKey
 							return (
 								<div
-									key={track.uniqueKey}
-									style={{ contentVisibility: 'auto', containIntrinsicSize: '0 56px' }}
 									onClick={() => handlePlayTrack(track, idx)}
 									className={`grid grid-cols-12 items-center px-3 py-2.5 rounded-xl hover:bg-white/5 transition-colors cursor-pointer group ${
 										isCurrentPlaying ? 'bg-primary/10 text-primary' : 'text-foreground'
@@ -529,7 +533,7 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
 									{/* Title & Cover */}
 									<div className="col-span-7 flex items-center gap-3 overflow-hidden pr-2">
 										<img
-											src={track.coverUrl || undefined}
+											src={toThumbnailUrl(track.coverUrl, 120)}
 											alt={track.title}
 											loading="lazy"
 											decoding="async"
@@ -570,8 +574,8 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
 									</div>
 								</div>
 							)
-						})}
-					</div>
+						}}
+					/>
 
 					{isLoadingMore && (
 						<div className="flex items-center justify-center gap-2 py-3 text-xs text-muted-foreground animate-pulse border-t border-white/5 mt-1">

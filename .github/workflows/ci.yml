@@ -62,3 +62,22 @@ jobs:
 
       - name: Run Rust Unit Tests
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  verify-rust-windows:
+    name: Verify Rust Windows Compilation & Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare Empty Frontend Dist for Tauri Context
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path apps/desktop/dist | Out-Null
+          New-Item -ItemType File -Force -Path apps/desktop/dist/index.html | Out-Null
+
+      - name: Check & Test Windows-Specific Rust Code
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

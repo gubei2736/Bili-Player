@@ -1,6 +1,7 @@
 pub mod exporter;
 pub mod http_client;
 pub mod local_scanner;
+pub mod secure_store;
 pub mod shortcuts;
 pub mod stream_proxy;
 pub mod window_ext;
@@ -54,9 +55,15 @@ pub fn run() {
             exporter::pick_export_path,
             exporter::pick_export_dir,
             exporter::open_folder_in_explorer,
+            exporter::get_ffmpeg_status,
+            exporter::set_ffmpeg_path,
+            exporter::pick_ffmpeg_binary,
             local_scanner::pick_local_music_dir,
             local_scanner::scan_local_music_dir,
             local_scanner::authorize_local_music_paths,
+            secure_store::save_secure_secret,
+            secure_store::load_secure_secret,
+            secure_store::delete_secure_secret,
             http_client::native_http_request,
             http_client::cancel_http_request,
             http_client::set_network_proxy_config,

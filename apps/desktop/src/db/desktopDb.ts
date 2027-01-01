@@ -112,9 +112,24 @@ const MIGRATE_AND_CLEAN_LOCALSTORAGE_KEYS = new Set([
 	'bbplayer_custom_library_playlists',
 	'bili_player_queue_store',
 	'bbplayer_history_store',
+	'bbplayer_play_history',
 	'bbplayer_auth_store',
 	'bbplayer_skin_store',
+	'bbplayer-external-music-storage',
+	'bbplayer-external-music-bindings',
 ])
+
+const SQLITE_WRITE_DEBOUNCE_MS = 400
+let activeFlushFn: (() => Promise<void>) | null = null
+
+/**
+ * 立即将所有防抖缓冲区中尚未落盘的状态刷入 SQLite（窗口关闭/退出前调用）
+ */
+export async function flushDesktopSqliteStorage(): Promise<void> {
+	if (activeFlushFn) {
+		await activeFlushFn()
+	}
+}
 
 async function getSqliteConnection(): Promise<Database> {
 	if (!sqliteConnectionPromise) {
@@ -135,6 +150,10 @@ async function getSqliteConnection(): Promise<Database> {
  */
 export function createDesktopSqliteStateStorage(): StateStorage {
 	const writeQueue = new Map<string, Promise<void>>()
+	const pendingWrites = new Map<
+		string,
+		{ value: string; timer: ReturnType<typeof setTimeout> }
+	>()
 
 	const enqueueWrite = (key: string, task: () => Promise<void>): Promise<void> => {
 		const prev = writeQueue.get(key) ?? Promise.resolve()
@@ -143,8 +162,64 @@ export function createDesktopSqliteStateStorage(): StateStorage {
 		return next
 	}
 
+	const writeKeyNow = async (name: string, value: string): Promise<void> => {
+		try {
+			const sqlite = await getSqliteConnection()
+			await enqueueWrite(name, async () => {
+				await sqlite.execute(
+					'INSERT INTO kv_state_store (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+					[name, value, Date.now()],
+				)
+			})
+			if (
+				MIGRATE_AND_CLEAN_LOCALSTORAGE_KEYS.has(name) &&
+				typeof window !== 'undefined' &&
+				window.localStorage
+			) {
+				try {
+					window.localStorage.removeItem(name)
+				} catch {}
+			}
+		} catch (err) {
+			console.warn(
+				`[DesktopDb] 写入 SQLite 状态 ${name} 失败，尝试兜底 localStorage:`,
+				err,
+			)
+			try {
+				if (typeof window !== 'undefined' && window.localStorage) {
+					window.localStorage.setItem(name, value)
+				}
+			} catch {}
+		}
+	}
+
+	const flushAllPending = async (): Promise<void> => {
+		const snapshot = Array.from(pendingWrites.entries())
+		pendingWrites.clear()
+		const tasks: Promise<void>[] = []
+		for (const [key, entry] of snapshot) {
+			clearTimeout(entry.timer)
+			tasks.push(writeKeyNow(key, entry.value))
+		}
+		await Promise.allSettled([...tasks, ...Array.from(writeQueue.values())])
+	}
+
+	activeFlushFn = flushAllPending
+
+	if (typeof window !== 'undefined') {
+		const handlePageUnload = () => {
+			flushAllPending().catch(() => {})
+		}
+		window.addEventListener('pagehide', handlePageUnload)
+		window.addEventListener('beforeunload', handlePageUnload)
+	}
+
 	return {
 		getItem: async (name: string): Promise<string | null> => {
+			const pending = pendingWrites.get(name)
+			if (pending) {
+				return pending.value
+			}
 			try {
 				const sqlite = await getSqliteConnection()
 				const rows = await sqlite.select<{ value: string }[]>(
@@ -185,34 +260,26 @@ export function createDesktopSqliteStateStorage(): StateStorage {
 		},
 
 		setItem: async (name: string, value: string): Promise<void> => {
-			try {
-				const sqlite = await getSqliteConnection()
-				await enqueueWrite(name, async () => {
-					await sqlite.execute(
-						'INSERT INTO kv_state_store (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-						[name, value, Date.now()],
-					)
-				})
-				if (
-					MIGRATE_AND_CLEAN_LOCALSTORAGE_KEYS.has(name) &&
-					typeof window !== 'undefined' &&
-					window.localStorage
-				) {
-					try {
-						window.localStorage.removeItem(name)
-					} catch {}
-				}
-			} catch (err) {
-				console.warn(`[DesktopDb] 写入 SQLite 状态 ${name} 失败，尝试兜底 localStorage:`, err)
-				try {
-					if (typeof window !== 'undefined' && window.localStorage) {
-						window.localStorage.setItem(name, value)
-					}
-				} catch {}
+			const existing = pendingWrites.get(name)
+			if (existing) {
+				clearTimeout(existing.timer)
 			}
+			const timer = setTimeout(() => {
+				const latest = pendingWrites.get(name)
+				if (latest && latest.timer === timer) {
+					pendingWrites.delete(name)
+					writeKeyNow(name, latest.value).catch(() => {})
+				}
+			}, SQLITE_WRITE_DEBOUNCE_MS)
+			pendingWrites.set(name, { value, timer })
 		},
 
 		removeItem: async (name: string): Promise<void> => {
+			const existing = pendingWrites.get(name)
+			if (existing) {
+				clearTimeout(existing.timer)
+				pendingWrites.delete(name)
+			}
 			try {
 				const sqlite = await getSqliteConnection()
 				await enqueueWrite(name, async () => {
