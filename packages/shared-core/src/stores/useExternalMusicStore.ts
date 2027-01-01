@@ -36,6 +36,20 @@ function stripAccountSecret(
 }
 
 /**
+ * 构造外部歌单曲目搜索 B 站音源时的统一关键词（采用「曲名-歌手」格式，无有效歌手时回退为曲名）。
+ */
+export function formatExternalTrackSearchKeyword(
+	track: Pick<ExternalTrackItem, 'title' | 'artist' | 'artists'>,
+): string {
+	const title = String(track.title || '').trim()
+	const primaryArtist = String(track.artists?.[0] || track.artist || '').trim()
+	if (title && primaryArtist && primaryArtist !== '未知歌手') {
+		return `${title}-${primaryArtist}`
+	}
+	return title || primaryArtist
+}
+
+/**
  * 根据外部歌单曲目与已绑定的 B 站目标音源构建可直接播放/导出的 BilibiliTrack。
  */
 export function buildBilibiliTrackFromExternal(

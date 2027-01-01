@@ -141,72 +141,80 @@ export const SOUND_FLAVOR_SCENES: SoundFlavorScene[] = [
 			reverbMix: 0,
 			vocalEnhancerEnabled: false,
 			dynamicLoudnessEnabled: false,
+			crossfeedEnabled: false,
 		},
 	},
 	{
 		id: 'vocal_poison',
 		name: '女声贴耳毒药',
-		subtitle: 'M/S 中置润泽 · 柔化齿音 · 空气泛音',
+		subtitle: '中置主唱靠前 · 柔化齿音 · 清澈呼吸感',
 		patch: {
 			activeFlavorId: 'vocal_poison',
 			enabled: true,
 			presetId: 'custom',
-			gains: [0, 0.5, 0.5, 0, 0.5, 1.5, 1.0, 0, 1.5, 2.5],
+			gains: [-1.0, -0.5, 0, -0.5, 1.0, 2.5, 2.0, -1.0, 1.5, 2.5],
 			vocalEnhancerEnabled: true,
-			vocalEnhancerIntensity: 3.8,
-			psychoBass: 0.15,
-			tubeWarmth: 0.35,
+			vocalEnhancerIntensity: 4.2,
+			psychoBass: 0,
+			tubeWarmth: 0.25,
 			reverbSpace: 'studio',
-			reverbMix: 0.18,
+			reverbMix: 0.16,
+			dynamicLoudnessEnabled: false,
+			crossfeedEnabled: false,
 		},
 	},
 	{
 		id: 'livehouse',
 		name: 'Livehouse 现场',
-		subtitle: '真卷积舞台空间 · 临场鼓点回弹',
+		subtitle: '舞台侧墙反射 · 鼓点弹跳与宽广临场',
 		patch: {
 			activeFlavorId: 'livehouse',
 			enabled: true,
 			presetId: 'custom',
-			gains: [2.0, 2.5, 1.5, 0, -0.5, 0.5, 1.5, 2.0, 2.5, 2.0],
+			gains: [2.0, 2.5, 1.0, -1.0, -0.5, 0.5, 1.5, 2.0, 2.5, 2.0],
 			vocalEnhancerEnabled: false,
-			psychoBass: 0.45,
-			tubeWarmth: 0.25,
+			psychoBass: 0.42,
+			tubeWarmth: 0.15,
 			reverbSpace: 'livehouse',
-			reverbMix: 0.34,
+			reverbMix: 0.36,
+			dynamicLoudnessEnabled: false,
+			crossfeedEnabled: false,
 		},
 	},
 	{
 		id: 'vinyl_warm',
 		name: '黑胶胆机暖声',
-		subtitle: '偶次谐波电子管醇厚感 · 久听不累',
+		subtitle: '醇厚电子管偶次谐波 · 柔化数码毛刺',
 		patch: {
 			activeFlavorId: 'vinyl_warm',
 			enabled: true,
 			presetId: 'custom',
-			gains: [1.5, 2.5, 2.0, 1.0, 0.5, 0.5, 0, -0.5, -1.0, -1.5],
-			vocalEnhancerEnabled: true,
-			vocalEnhancerIntensity: 2.8,
-			psychoBass: 0.3,
-			tubeWarmth: 0.65,
+			gains: [1.5, 2.5, 2.5, 1.5, 0.5, 0, -0.5, -1.5, -2.5, -3.5],
+			vocalEnhancerEnabled: false,
+			psychoBass: 0.22,
+			tubeWarmth: 0.78,
 			reverbSpace: 'lounge',
-			reverbMix: 0.2,
+			reverbMix: 0.22,
+			dynamicLoudnessEnabled: false,
+			crossfeedEnabled: false,
 		},
 	},
 	{
 		id: 'bass_cannon',
 		name: '澎湃低音炮',
-		subtitle: '心理声学次低频激励 · 深沉不轰头',
+		subtitle: '强力次低频倍频激励 · 紧致有力不轰头',
 		patch: {
 			activeFlavorId: 'bass_cannon',
 			enabled: true,
 			presetId: 'custom',
-			gains: [2.5, 3.0, 1.5, -0.5, -0.5, 0, 1.0, 1.5, 2.0, 1.5],
+			gains: [3.5, 4.0, 2.0, -1.5, -0.5, 0, 0.5, 1.0, 1.5, 1.0],
 			vocalEnhancerEnabled: false,
-			psychoBass: 0.78,
-			tubeWarmth: 0.3,
+			psychoBass: 0.85,
+			tubeWarmth: 0.15,
 			reverbSpace: 'studio',
-			reverbMix: 0.14,
+			reverbMix: 0.06,
+			dynamicLoudnessEnabled: false,
+			crossfeedEnabled: false,
 		},
 	},
 	{
@@ -217,13 +225,14 @@ export const SOUND_FLAVOR_SCENES: SoundFlavorScene[] = [
 			activeFlavorId: 'late_night',
 			enabled: true,
 			presetId: 'custom',
-			gains: [1.0, 1.5, 1.0, 0, 0, 0.5, 0.5, 0, 1.0, 1.5],
+			gains: [1.5, 1.5, 0.5, 0, 0, 0.5, 0, -0.5, 0.5, 1.0],
+			vocalEnhancerEnabled: false,
 			dynamicLoudnessEnabled: true,
 			crossfeedEnabled: true,
-			psychoBass: 0.25,
-			tubeWarmth: 0.4,
+			psychoBass: 0.2,
+			tubeWarmth: 0.45,
 			reverbSpace: 'lounge',
-			reverbMix: 0.18,
+			reverbMix: 0.24,
 		},
 	},
 ]
@@ -252,34 +261,43 @@ export function isAnyAudioFxActive(s: EqualizerSettings): boolean {
 	)
 }
 
+// 各频段对人耳感知响度的相对权重（中频 250Hz~4kHz 最敏感，极低/极高频次之）
+const PERCEPTUAL_BAND_WEIGHTS = [0.55, 0.68, 0.85, 0.95, 1.0, 1.05, 1.05, 0.95, 0.78, 0.55]
+
 /**
- * 计算 10 段均衡器的自动防削波前级预衰减增益 (Auto-Preamp Headroom Gain, 0.25 ~ 1.0)。
- * 当用户或听感预设推高正增益频段时，自动预留对应动态净空，从源头杜绝 0dBFS 满幅音源叠加削波破音。
+ * 计算 10 段均衡器的温和感知等响度配平增益 (Perceptual Auto-Preamp Gain, ~0.45 ~ 1.0)。
+ * - 常规氛围场景或轻中度 EQ 曲线仅做 -0.3 ~ -1.2 dB 感知响度配平，保证切换场景与「原汁原味」响度一致、不再变小声；
+ * - 用户手动将多段 EQ 大幅推高 (+6 ~ +12 dB) 时才加大前级衰减，配合末端临界透明安全峰值护栏彻底杜绝削波破音。
  */
 export function computeAutoEqPreampGain(s: EqualizerSettings): number {
 	let autoTrimDb = 0
 	if (s.enabled && Array.isArray(s.gains)) {
 		let maxPos = 0
-		let posSum = 0
-		for (const g of s.gains) {
+		let weightedPosSum = 0
+		let weightSum = 0
+		for (let i = 0; i < s.gains.length; i++) {
+			const g = s.gains[i]
+			const w = PERCEPTUAL_BAND_WEIGHTS[i] ?? 0.85
+			weightSum += w
 			if (typeof g === 'number' && g > 0) {
 				if (g > maxPos) maxPos = g
-				posSum += g
+				weightedPosSum += g * w
 			}
 		}
 		if (maxPos > 0) {
-			// 相邻 Q=1.4 滤波器频带存在部分重叠，按最大单段增益 + 相邻协同余量预留净空
-			const extraOverlap = Math.max(0, (posSum - maxPos) * 0.14)
-			autoTrimDb += Math.min(13.0, maxPos + Math.min(2.5, extraOverlap))
+			const avgWeightedPos = weightSum > 0 ? weightedPosSum / weightSum : 0
+			// 常规提升 (+2~+4dB) 仅温和配平 0.4~1.2dB，大额手动拉高 (+6~+12dB) 渐进增强保护
+			const excessPeakTrim = Math.max(0, maxPos - 3.5) * 0.42
+			autoTrimDb += Math.min(6.5, avgWeightedPos * 0.55 + excessPeakTrim)
 		}
 	}
-	// 开启前置 Crossfeed 时左右叠加峰值最多上升 ~2.2dB，预留对应净空
+	// 开启前置 Crossfeed 时仅做极轻 -0.8dB 声压配平
 	const isHeadphoneSpatial = Boolean(
 		s.spatialSurroundEnabled &&
 			(s.spatialDeviceType || 'headphone') === 'headphone',
 	)
 	if (s.crossfeedEnabled && !isHeadphoneSpatial) {
-		autoTrimDb += 2.2
+		autoTrimDb += 0.8
 	}
 	if (autoTrimDb <= 0.05) return 1.0
 	return Math.pow(10, -autoTrimDb / 20)

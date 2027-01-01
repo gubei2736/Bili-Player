@@ -9,6 +9,36 @@ import { getOrCreateImpulseBuffer } from './ImpulseResponseGenerator'
 export const WAVESHAPER_HEADROOM_RANGE = 4.0
 export const WAVESHAPER_PRE_SCALE = 1.0 / WAVESHAPER_HEADROOM_RANGE // 0.25 (-12dB)
 
+export const SAFETY_LIMITER_HEADROOM_RANGE = 4.0
+export const SAFETY_LIMITER_PRE_SCALE = 1.0 / SAFETY_LIMITER_HEADROOM_RANGE
+export const SAFETY_LIMITER_KNEE = 0.90
+export const SAFETY_LIMITER_CEILING = 0.985
+
+/**
+ * 构造临界透明安全峰值护栏曲线 (宽动态输入域 [-4, +4])：
+ * - |x| <= 0.90：严格线性恒等 y = x，对正常音乐电平零染色、零压缩、零响度损失；
+ * - |x| > 0.90：C1 连续双曲正切光滑弯曲至渐近上限 0.985 (-0.13 dBFS)，
+ *   既允许等响度氛围场景饱满输出，又彻底杜绝瞬间峰值超 0dBFS 触发数字削波破音。
+ */
+export function createSafetyLimiterCurve(samples = 16385): Float32Array {
+	const curve = new Float32Array(samples)
+	const knee = SAFETY_LIMITER_KNEE
+	const headroom = SAFETY_LIMITER_CEILING - knee // 0.085
+
+	for (let i = 0; i < samples; i++) {
+		const u = (i * 2) / (samples - 1) - 1
+		const x = u * SAFETY_LIMITER_HEADROOM_RANGE
+		const absX = Math.abs(x)
+		if (absX <= knee) {
+			curve[i] = x
+		} else {
+			const limited = knee + headroom * Math.tanh((absX - knee) / headroom)
+			curve[i] = Math.sign(x) * Math.min(SAFETY_LIMITER_CEILING, limited)
+		}
+	}
+	return curve
+}
+
 /**
  * 构造宽动态域 ([-4, +4]) 甲类电子管微非对称偶次谐波温暖传输曲线。
  * - 在正常音乐电平 (|x| <= 1.0) 内保持温和低失真 (~1.5% 甜润偶次泛音)，斜率精确校准为 1.0；
@@ -124,9 +154,16 @@ export class EuphonicProcessor {
 	private reverbDryGain: GainNode
 	private reverbPreHighpass: BiquadFilterNode
 	private reverbConvolver: ConvolverNode
-	private reverbHighDamping: BiquadFilterNode
 	private reverbWetGain: GainNode
 	private activeReverbSpace: ReverbSpaceType = 'studio'
+
+	// 按需动态断连状态：关闭/0% 时物理断开重型 WaveShaper / Convolver 输入，彻底释放实时音频线程 CPU
+	private bassBranchConnected = false
+	private warmthBranchConnected = false
+	private reverbBranchConnected = false
+	private bassDisconnectTimer: ReturnType<typeof setTimeout> | null = null
+	private warmthDisconnectTimer: ReturnType<typeof setTimeout> | null = null
+	private reverbDisconnectTimer: ReturnType<typeof setTimeout> | null = null
 
 	constructor(audioCtx: AudioContext) {
 		this.audioCtx = audioCtx
@@ -163,7 +200,7 @@ export class EuphonicProcessor {
 
 		this.bassShaper = audioCtx.createWaveShaper()
 		this.bassShaper.curve = createPsychoBassHarmonicCurve()
-		this.bassShaper.oversample = '4x'
+		this.bassShaper.oversample = '2x'
 
 		this.bassDcBlocker = audioCtx.createBiquadFilter()
 		this.bassDcBlocker.type = 'highpass'
@@ -178,7 +215,7 @@ export class EuphonicProcessor {
 		this.bassWetGain = audioCtx.createGain()
 		this.bassWetGain.gain.setValueAtTime(0, now)
 
-		this.inputNode.connect(this.bassBandpass)
+		// 虚拟重低音支路内部预连，但入口 (inputNode -> bassBandpass) 按需动态接通
 		this.bassBandpass.connect(this.bassPreScaleGain)
 		this.bassPreScaleGain.connect(this.bassShaper)
 		this.bassShaper.connect(this.bassDcBlocker)
@@ -200,7 +237,7 @@ export class EuphonicProcessor {
 
 		this.warmthShaper = audioCtx.createWaveShaper()
 		this.warmthShaper.curve = createTubeWarmthCurve(0.75, 0.14)
-		this.warmthShaper.oversample = '4x'
+		this.warmthShaper.oversample = '2x'
 
 		this.warmthDcBlocker = audioCtx.createBiquadFilter()
 		this.warmthDcBlocker.type = 'highpass'
@@ -215,7 +252,7 @@ export class EuphonicProcessor {
 		this.postBassNode.connect(this.warmthDryGain)
 		this.warmthDryGain.connect(this.postWarmthNode)
 
-		this.postBassNode.connect(this.warmthRollOff)
+		// 胆机支路内部预连，但入口 (postBassNode -> warmthRollOff) 按需动态接通
 		this.warmthRollOff.connect(this.warmthPreScaleGain)
 		this.warmthPreScaleGain.connect(this.warmthShaper)
 		this.warmthShaper.connect(this.warmthDcBlocker)
@@ -322,17 +359,12 @@ export class EuphonicProcessor {
 
 		this.reverbPreHighpass = audioCtx.createBiquadFilter()
 		this.reverbPreHighpass.type = 'highpass'
-		this.reverbPreHighpass.frequency.setValueAtTime(190, now)
+		this.reverbPreHighpass.frequency.setValueAtTime(175, now)
 		this.reverbPreHighpass.Q.setValueAtTime(0.707, now)
 
 		this.reverbConvolver = audioCtx.createConvolver()
 		this.reverbConvolver.normalize = false
 		this.reverbConvolver.buffer = getOrCreateImpulseBuffer(audioCtx, 'studio')
-
-		this.reverbHighDamping = audioCtx.createBiquadFilter()
-		this.reverbHighDamping.type = 'highshelf'
-		this.reverbHighDamping.frequency.setValueAtTime(7800, now)
-		this.reverbHighDamping.gain.setValueAtTime(-2.5, now)
 
 		this.reverbWetGain = audioCtx.createGain()
 		this.reverbWetGain.gain.setValueAtTime(0.0, now)
@@ -340,60 +372,151 @@ export class EuphonicProcessor {
 		this.postVocalNode.connect(this.reverbDryGain)
 		this.reverbDryGain.connect(this.outputNode)
 
-		this.postVocalNode.connect(this.reverbPreHighpass)
+		// 混响卷积支路内部预连，但入口 (postVocalNode -> reverbPreHighpass) 按需动态接通
+		// 移除统一高频衰减盖板，使 4 大空间脉冲各自的频谱明暗差异完整展现
 		this.reverbPreHighpass.connect(this.reverbConvolver)
-		this.reverbConvolver.connect(this.reverbHighDamping)
-		this.reverbHighDamping.connect(this.reverbWetGain)
+		this.reverbConvolver.connect(this.reverbWetGain)
 		this.reverbWetGain.connect(this.outputNode)
+	}
+
+	private setBranchConnected(
+		kind: 'bass' | 'warmth' | 'reverb',
+		shouldConnect: boolean,
+	): void {
+		if (kind === 'bass') {
+			if (this.bassDisconnectTimer) {
+				clearTimeout(this.bassDisconnectTimer)
+				this.bassDisconnectTimer = null
+			}
+			if (shouldConnect) {
+				if (!this.bassBranchConnected) {
+					try {
+						this.inputNode.connect(this.bassBandpass)
+						this.bassBranchConnected = true
+					} catch {}
+				}
+			} else if (this.bassBranchConnected) {
+				this.bassDisconnectTimer = setTimeout(() => {
+					this.bassDisconnectTimer = null
+					if (this.bassBranchConnected) {
+						try {
+							this.inputNode.disconnect(this.bassBandpass)
+						} catch {}
+						this.bassBranchConnected = false
+					}
+				}, 180)
+			}
+			return
+		}
+
+		if (kind === 'warmth') {
+			if (this.warmthDisconnectTimer) {
+				clearTimeout(this.warmthDisconnectTimer)
+				this.warmthDisconnectTimer = null
+			}
+			if (shouldConnect) {
+				if (!this.warmthBranchConnected) {
+					try {
+						this.postBassNode.connect(this.warmthRollOff)
+						this.warmthBranchConnected = true
+					} catch {}
+				}
+			} else if (this.warmthBranchConnected) {
+				this.warmthDisconnectTimer = setTimeout(() => {
+					this.warmthDisconnectTimer = null
+					if (this.warmthBranchConnected) {
+						try {
+							this.postBassNode.disconnect(this.warmthRollOff)
+						} catch {}
+						this.warmthBranchConnected = false
+					}
+				}, 180)
+			}
+			return
+		}
+
+		if (this.reverbDisconnectTimer) {
+			clearTimeout(this.reverbDisconnectTimer)
+			this.reverbDisconnectTimer = null
+		}
+		if (shouldConnect) {
+			if (!this.reverbBranchConnected) {
+				try {
+					this.postVocalNode.connect(this.reverbPreHighpass)
+					this.reverbBranchConnected = true
+				} catch {}
+			}
+		} else if (this.reverbBranchConnected) {
+			this.reverbDisconnectTimer = setTimeout(() => {
+				this.reverbDisconnectTimer = null
+				if (this.reverbBranchConnected) {
+					try {
+						this.postVocalNode.disconnect(this.reverbPreHighpass)
+					} catch {}
+					this.reverbBranchConnected = false
+				}
+			}, 220)
+		}
 	}
 
 	public updateSettings(settings: EqualizerSettings): void {
 		const now = this.audioCtx.currentTime
 		const ramp = 0.035
 
-		// 1. 更新心理声学虚拟重低音 (主干同步微配平，叠加泛音后总峰值不越界)
+		// 1. 更新心理声学虚拟重低音 (不再砍干声响度，仅用 210Hz 微凹消除低频浑浊)
 		const bassAmt = Math.max(0, Math.min(1, settings.psychoBass || 0))
-		this.bassDryTrim.gain.setTargetAtTime(1.0 - 0.14 * bassAmt, now, ramp)
+		this.setBranchConnected('bass', bassAmt > 0.005)
+		this.bassDryTrim.gain.setTargetAtTime(1.0, now, ramp)
 		this.bassMudCutFilter.gain.setTargetAtTime(-1.8 * bassAmt, now, ramp)
 		this.bassPreScaleGain.gain.setTargetAtTime(
 			WAVESHAPER_PRE_SCALE * (1.0 + 0.45 * bassAmt),
 			now,
 			ramp,
 		)
-		this.bassWetGain.gain.setTargetAtTime(0.45 * bassAmt, now, ramp)
+		this.bassWetGain.gain.setTargetAtTime(
+			bassAmt > 0.005 ? 0.52 * bassAmt : 0,
+			now,
+			ramp,
+		)
 
-		// 2. 更新胆机偶次谐波温暖度
-		// 注意：warmthShaper 输入已预乘 WAVESHAPER_PRE_SCALE (0.25)，其小信号输出约为 0.25x，
-		// 因此湿声恢复系数需乘回 4.0（或按干湿比例 1 - mix : mix * 3.85 恒功率互补），绝不破音！
+		// 2. 更新胆机偶次谐波温暖度 (4x 宽动态域单位增益闭环，无损恒响度)
 		const warmthAmt = Math.max(0, Math.min(1, settings.tubeWarmth || 0))
+		this.setBranchConnected('warmth', warmthAmt > 0.005)
 		const driveBoost = 1.0 + 0.35 * warmthAmt
 		this.warmthPreScaleGain.gain.setTargetAtTime(
 			WAVESHAPER_PRE_SCALE * driveBoost,
 			now,
 			ramp,
 		)
-		this.warmthDryGain.gain.setTargetAtTime(1.0 - 0.65 * warmthAmt, now, ramp)
+		this.warmthDryGain.gain.setTargetAtTime(
+			warmthAmt > 0.005 ? 1.0 - 0.65 * warmthAmt : 1.0,
+			now,
+			ramp,
+		)
 		this.warmthWetGain.gain.setTargetAtTime(
-			(0.65 * warmthAmt * WAVESHAPER_HEADROOM_RANGE) / driveBoost,
+			warmthAmt > 0.005
+				? (0.65 * warmthAmt * WAVESHAPER_HEADROOM_RANGE) / driveBoost
+				: 0,
 			now,
 			ramp,
 		)
 
-		// 3. 更新 M/S 中置人声贴耳润泽与柔化除齿音 (含中置净空自动配平)
+		// 3. 更新 M/S 中置人声贴耳润泽与柔化除齿音 (极轻中置微配平，避免开启人声润泽后声音变小)
 		const vocalActive = Boolean(settings.vocalEnhancerEnabled)
 		const intensity = Math.max(1.5, Math.min(6.0, settings.vocalEnhancerIntensity || 3.5))
 		const scale = intensity / 3.5
 
-		const midTrimLinear = vocalActive ? Math.pow(10, (-1.4 * scale) / 20) : 1.0
+		const midTrimLinear = vocalActive ? Math.pow(10, (-0.4 * scale) / 20) : 1.0
 		this.vocalMidTrim.gain.setTargetAtTime(midTrimLinear, now, ramp)
 		this.vocalMidLowClean.gain.setTargetAtTime(vocalActive ? -1.8 * scale : 0, now, ramp)
-		this.vocalMidWarmBody.gain.setTargetAtTime(vocalActive ? 1.2 * scale : 0, now, ramp)
-		this.vocalMidPresence.gain.setTargetAtTime(vocalActive ? 2.4 * scale : 0, now, ramp)
+		this.vocalMidWarmBody.gain.setTargetAtTime(vocalActive ? 1.3 * scale : 0, now, ramp)
+		this.vocalMidPresence.gain.setTargetAtTime(vocalActive ? 2.6 * scale : 0, now, ramp)
 		this.vocalMidDeEsser.gain.setTargetAtTime(vocalActive ? -2.4 * scale : 0, now, ramp)
-		this.vocalMidAirShelf.gain.setTargetAtTime(vocalActive ? 1.8 * scale : 0, now, ramp)
-		this.vocalSideUnmask.gain.setTargetAtTime(vocalActive ? -1.6 * scale : 0, now, ramp)
+		this.vocalMidAirShelf.gain.setTargetAtTime(vocalActive ? 2.0 * scale : 0, now, ramp)
+		this.vocalSideUnmask.gain.setTargetAtTime(vocalActive ? -1.8 * scale : 0, now, ramp)
 
-		// 4. 更新真立体声脉冲卷积空间混响 (IR 已做 L2=0.68 单位功率归一化，干湿平滑互补不超 0dBFS)
+		// 4. 更新真立体声脉冲卷积空间混响
+		// 空间模型联动前置高通 + 保持直达声满响度 + 对数感知湿声曲线，使 4 大空间听感清晰分明
 		const targetSpace: ReverbSpaceType = settings.reverbSpace || 'studio'
 		if (targetSpace !== this.activeReverbSpace) {
 			this.activeReverbSpace = targetSpace
@@ -404,8 +527,37 @@ export class EuphonicProcessor {
 				)
 			} catch {}
 		}
+		const preHpMap: Record<ReverbSpaceType, number> = {
+			livehouse: 110,
+			lounge: 140,
+			hall: 150,
+			studio: 175,
+		}
+		this.reverbPreHighpass.frequency.setTargetAtTime(
+			preHpMap[targetSpace] ?? 160,
+			now,
+			ramp,
+		)
+
 		const mixAmt = Math.max(0, Math.min(1, settings.reverbMix || 0))
-		this.reverbDryGain.gain.setTargetAtTime(1.0 - 0.22 * mixAmt, now, ramp)
-		this.reverbWetGain.gain.setTargetAtTime(0.42 * mixAmt, now, ramp)
+		const reverbActive = mixAmt > 0.005
+		this.setBranchConnected('reverb', reverbActive)
+
+		// 常规空间包裹度 (<= 45%) 保持 1.0 满幅直达声，绝不压小音量；大湿声占比才温和平衡干湿
+		const dryGainTarget =
+			mixAmt <= 0.45 ? 1.0 : 1.0 - 0.16 * ((mixAmt - 0.45) / 0.55)
+		const wetGainTarget = reverbActive ? 0.85 * Math.pow(mixAmt, 0.72) : 0
+		this.reverbDryGain.gain.setTargetAtTime(dryGainTarget, now, ramp)
+		this.reverbWetGain.gain.setTargetAtTime(wetGainTarget, now, ramp)
+	}
+
+	public dispose(): void {
+		if (this.bassDisconnectTimer) clearTimeout(this.bassDisconnectTimer)
+		if (this.warmthDisconnectTimer) clearTimeout(this.warmthDisconnectTimer)
+		if (this.reverbDisconnectTimer) clearTimeout(this.reverbDisconnectTimer)
+		try {
+			this.inputNode.disconnect()
+			this.outputNode.disconnect()
+		} catch {}
 	}
 }

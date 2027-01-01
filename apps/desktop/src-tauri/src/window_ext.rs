@@ -51,6 +51,66 @@ pub fn enable_windows_dark_mode() {
     win32_theme::enable_windows_dark_mode();
 }
 
+/// 防止 Windows 11/10 在本应用窗口被其他应用遮挡或最小化时，
+/// 通过 EcoQoS (效率模式) 降频、挪到能效小核导致 WebView2 音频播放卡顿断流。
+#[cfg(target_os = "windows")]
+pub fn configure_audio_realtime_process() {
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetPriorityClass(hProcess: *mut std::ffi::c_void, dwPriorityClass: u32) -> i32;
+        fn GetModuleHandleA(lpModuleName: *const u8) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            hModule: *mut std::ffi::c_void,
+            lpProcName: *const u8,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    unsafe {
+        let current_proc = GetCurrentProcess();
+        // 1. 提升进程调度优先级至 ABOVE_NORMAL，确保切到其他应用或高负载软件时音频流不断帧
+        let _ = SetPriorityClass(current_proc, ABOVE_NORMAL_PRIORITY_CLASS);
+
+        // 2. 动态调用 SetProcessInformation 显式禁用 EcoQoS 电源节流 (ControlMask=1, StateMask=0)
+        let kernel32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if !kernel32.is_null() {
+            let set_proc_info_ptr =
+                GetProcAddress(kernel32, b"SetProcessInformation\0".as_ptr());
+            if !set_proc_info_ptr.is_null() {
+                let set_proc_info: unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    i32,
+                    *const std::ffi::c_void,
+                    u32,
+                ) -> i32 = std::mem::transmute(set_proc_info_ptr);
+
+                let throttling = ProcessPowerThrottlingState {
+                    version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    state_mask: 0,
+                };
+                let _ = set_proc_info(
+                    current_proc,
+                    PROCESS_POWER_THROTTLING,
+                    &throttling as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn get_cursor_pos() -> (i32, i32) {
     unsafe {

@@ -48,9 +48,18 @@ export class SpatialSurroundProcessor {
 	private dryGain: GainNode
 	private wetGain: GainNode
 
-	// 设备主分支增益
+	// 设备主分支增益与按需动态断连状态（未启用时物理断开，释放 DTS/8D 卷积与滤波线程开销）
 	private headphoneBranchGain: GainNode
 	private speakerBranchGain: GainNode
+	private headphoneBranchConnected = false
+	private speakerBranchConnected = false
+	private activeSubConnected: Record<SpatialHeadphoneMode, boolean> = {
+		hrtf: false,
+		dts: false,
+		hesuvi: false,
+		'8d': false,
+	}
+	private disconnectTimers: Map<string, ReturnType<typeof setTimeout>> = new Map()
 
 	// ==================== 1. 耳机模式 4 大专属引擎子增益 ====================
 	private hrtfSubGain: GainNode
@@ -198,16 +207,13 @@ export class SpatialSurroundProcessor {
 		this.inputNode.connect(this.dryGain)
 		this.dryGain.connect(this.outputNode)
 
-		// 分支总控
+		// 分支总控（默认物理断开，仅在开启全景环绕时按需接通对应设备与模式，零闲置 CPU 占用）
 		this.headphoneBranchGain = this.audioCtx.createGain()
 		this.speakerBranchGain = this.audioCtx.createGain()
 		this.headphoneBranchGain.gain.setValueAtTime(0.0, now)
 		this.speakerBranchGain.gain.setValueAtTime(0.0, now)
 
-		this.inputNode.connect(this.headphoneBranchGain)
-		this.inputNode.connect(this.speakerBranchGain)
-
-		// 耳机 4 大子引擎分配增益
+		// 耳机 4 大子引擎分配增益（按需互斥接通，避免闲置 ConvolverNode 空跑）
 		this.hrtfSubGain = this.audioCtx.createGain()
 		this.dtsSubGain = this.audioCtx.createGain()
 		this.hesuviSubGain = this.audioCtx.createGain()
@@ -217,11 +223,6 @@ export class SpatialSurroundProcessor {
 		this.dtsSubGain.gain.setValueAtTime(0.0, now)
 		this.hesuviSubGain.gain.setValueAtTime(0.0, now)
 		this.eightDSubGain.gain.setValueAtTime(0.0, now)
-
-		this.headphoneBranchGain.connect(this.hrtfSubGain)
-		this.headphoneBranchGain.connect(this.dtsSubGain)
-		this.headphoneBranchGain.connect(this.hesuviSubGain)
-		this.headphoneBranchGain.connect(this.eightDSubGain)
 
 		// ==================== 1.1 构建 HRTF 纯净监听网络 ====================
 		this.hrtfSplitter = this.audioCtx.createChannelSplitter(2)
@@ -743,8 +744,103 @@ export class SpatialSurroundProcessor {
 		this.wetGain.connect(this.outputNode)
 	}
 
+	private scheduleDisconnect(key: string, fn: () => void, delayMs = 220): void {
+		const prev = this.disconnectTimers.get(key)
+		if (prev) clearTimeout(prev)
+		const timer = setTimeout(() => {
+			this.disconnectTimers.delete(key)
+			fn()
+		}, delayMs)
+		this.disconnectTimers.set(key, timer)
+	}
+
+	private cancelDisconnect(key: string): void {
+		const prev = this.disconnectTimers.get(key)
+		if (prev) {
+			clearTimeout(prev)
+			this.disconnectTimers.delete(key)
+		}
+	}
+
+	private setDeviceBranchConnection(
+		device: 'headphone' | 'speaker',
+		shouldConnect: boolean,
+	): void {
+		const key = `device_${device}`
+		this.cancelDisconnect(key)
+		if (device === 'headphone') {
+			if (shouldConnect) {
+				if (!this.headphoneBranchConnected) {
+					try {
+						this.inputNode.connect(this.headphoneBranchGain)
+						this.headphoneBranchConnected = true
+					} catch {}
+				}
+			} else if (this.headphoneBranchConnected) {
+				this.scheduleDisconnect(key, () => {
+					if (this.headphoneBranchConnected) {
+						try {
+							this.inputNode.disconnect(this.headphoneBranchGain)
+						} catch {}
+						this.headphoneBranchConnected = false
+					}
+				})
+			}
+		} else {
+			if (shouldConnect) {
+				if (!this.speakerBranchConnected) {
+					try {
+						this.inputNode.connect(this.speakerBranchGain)
+						this.speakerBranchConnected = true
+					} catch {}
+				}
+			} else if (this.speakerBranchConnected) {
+				this.scheduleDisconnect(key, () => {
+					if (this.speakerBranchConnected) {
+						try {
+							this.inputNode.disconnect(this.speakerBranchGain)
+						} catch {}
+						this.speakerBranchConnected = false
+					}
+				})
+			}
+		}
+	}
+
+	private setHeadphoneSubConnection(
+		mode: SpatialHeadphoneMode,
+		shouldConnect: boolean,
+	): void {
+		const key = `sub_${mode}`
+		this.cancelDisconnect(key)
+		const nodeMap: Record<SpatialHeadphoneMode, GainNode> = {
+			hrtf: this.hrtfSubGain,
+			dts: this.dtsSubGain,
+			hesuvi: this.hesuviSubGain,
+			'8d': this.eightDSubGain,
+		}
+		const targetNode = nodeMap[mode]
+		if (shouldConnect) {
+			if (!this.activeSubConnected[mode]) {
+				try {
+					this.headphoneBranchGain.connect(targetNode)
+					this.activeSubConnected[mode] = true
+				} catch {}
+			}
+		} else if (this.activeSubConnected[mode]) {
+			this.scheduleDisconnect(key, () => {
+				if (this.activeSubConnected[mode]) {
+					try {
+						this.headphoneBranchGain.disconnect(targetNode)
+					} catch {}
+					this.activeSubConnected[mode] = false
+				}
+			})
+		}
+	}
+
 	/**
-	 * 更新全景环绕配置 (平滑渐变无爆音)
+	 * 更新全景环绕配置 (平滑渐变无爆音 + 闲置子引擎物理断连省电防卡顿)
 	 */
 	public updateSettings(settings: EqualizerSettings): void {
 		const now = this.audioCtx.currentTime
@@ -753,7 +849,7 @@ export class SpatialSurroundProcessor {
 		const isEnabled = Boolean(settings.spatialSurroundEnabled)
 
 		if (!isEnabled) {
-			// 完全旁通
+			// 完全旁通：淡出后物理断开所有重型分支
 			this.dryGain.gain.setTargetAtTime(1.0, now, rampTime)
 			this.wetGain.gain.setTargetAtTime(0.0, now, rampTime)
 			this.headphoneBranchGain.gain.setTargetAtTime(0.0, now, rampTime)
@@ -762,6 +858,12 @@ export class SpatialSurroundProcessor {
 			this.dtsSubGain.gain.setTargetAtTime(0.0, now, rampTime)
 			this.hesuviSubGain.gain.setTargetAtTime(0.0, now, rampTime)
 			this.eightDSubGain.gain.setTargetAtTime(0.0, now, rampTime)
+			this.setDeviceBranchConnection('headphone', false)
+			this.setDeviceBranchConnection('speaker', false)
+			this.setHeadphoneSubConnection('hrtf', false)
+			this.setHeadphoneSubConnection('dts', false)
+			this.setHeadphoneSubConnection('hesuvi', false)
+			this.setHeadphoneSubConnection('8d', false)
 			this.stop8dLoop()
 			return
 		}
@@ -773,16 +875,23 @@ export class SpatialSurroundProcessor {
 		const deviceType: SpatialDeviceType = settings.spatialDeviceType || 'headphone'
 
 		if (deviceType === 'headphone') {
+			this.setDeviceBranchConnection('headphone', true)
+			this.setDeviceBranchConnection('speaker', false)
 			this.headphoneBranchGain.gain.setTargetAtTime(1.0, now, rampTime)
 			this.speakerBranchGain.gain.setTargetAtTime(0.0, now, rampTime)
 
 			const mode: SpatialHeadphoneMode = settings.spatialHeadphoneMode || 'dts'
 
-			// 4 个子引擎独立互斥切换：预留防削波安全净空系数 (Headroom Trim)，避免双耳交叉、耳廓共振与低频搁架叠加超 0dBFS
-			this.hrtfSubGain.gain.setTargetAtTime(mode === 'hrtf' ? 0.72 : 0.0, now, rampTime)
-			this.dtsSubGain.gain.setTargetAtTime(mode === 'dts' ? 0.66 : 0.0, now, rampTime)
-			this.hesuviSubGain.gain.setTargetAtTime(mode === 'hesuvi' ? 0.78 : 0.0, now, rampTime)
-			this.eightDSubGain.gain.setTargetAtTime(mode === '8d' ? 0.86 : 0.0, now, rampTime)
+			// 仅接通当前选中的单个子引擎，断开其余闲置卷积/滤波链路；同时抬升等响度系数避免声音变小
+			this.setHeadphoneSubConnection('hrtf', mode === 'hrtf')
+			this.setHeadphoneSubConnection('dts', mode === 'dts')
+			this.setHeadphoneSubConnection('hesuvi', mode === 'hesuvi')
+			this.setHeadphoneSubConnection('8d', mode === '8d')
+
+			this.hrtfSubGain.gain.setTargetAtTime(mode === 'hrtf' ? 0.86 : 0.0, now, rampTime)
+			this.dtsSubGain.gain.setTargetAtTime(mode === 'dts' ? 0.84 : 0.0, now, rampTime)
+			this.hesuviSubGain.gain.setTargetAtTime(mode === 'hesuvi' ? 0.88 : 0.0, now, rampTime)
+			this.eightDSubGain.gain.setTargetAtTime(mode === '8d' ? 0.90 : 0.0, now, rampTime)
 
 			if (mode === '8d') {
 				this.orbitSpeedSeconds = typeof settings.spatial8dSpeed === 'number'
@@ -793,9 +902,16 @@ export class SpatialSurroundProcessor {
 				this.stop8dLoop()
 			}
 		} else {
-			// 电脑音箱分支 (预留 M/S 拉宽与交叉叠加防削波净空 0.76x)
+			// 电脑音箱分支
+			this.setDeviceBranchConnection('headphone', false)
+			this.setDeviceBranchConnection('speaker', true)
+			this.setHeadphoneSubConnection('hrtf', false)
+			this.setHeadphoneSubConnection('dts', false)
+			this.setHeadphoneSubConnection('hesuvi', false)
+			this.setHeadphoneSubConnection('8d', false)
+
 			this.headphoneBranchGain.gain.setTargetAtTime(0.0, now, rampTime)
-			this.speakerBranchGain.gain.setTargetAtTime(0.76, now, rampTime)
+			this.speakerBranchGain.gain.setTargetAtTime(0.88, now, rampTime)
 			this.hrtfSubGain.gain.setTargetAtTime(0.0, now, rampTime)
 			this.dtsSubGain.gain.setTargetAtTime(0.0, now, rampTime)
 			this.hesuviSubGain.gain.setTargetAtTime(0.0, now, rampTime)
@@ -931,6 +1047,10 @@ export class SpatialSurroundProcessor {
 
 	public dispose(): void {
 		this.stop8dLoop()
+		for (const timer of this.disconnectTimers.values()) {
+			clearTimeout(timer)
+		}
+		this.disconnectTimers.clear()
 		try {
 			this.inputNode.disconnect()
 			this.outputNode.disconnect()

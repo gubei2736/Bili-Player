@@ -116,8 +116,8 @@ export const EqualizerModal: React.FC<EqualizerModalProps> = ({
 			...settings,
 			activeFlavorId: 'custom',
 			reverbSpace: space,
-			// 若当前包裹度为 0，切换空间模型时自动赋予 22% 舒适空间感立即出声体验
-			reverbMix: settings.reverbMix < 0.02 ? 0.22 : settings.reverbMix,
+			// 切换空间模型时若当前包裹度低于 25%，自动调至 35% 以便即刻听出不同空间的鲜明差异
+			reverbMix: settings.reverbMix < 0.25 ? 0.35 : settings.reverbMix,
 		})
 	}
 
@@ -327,7 +327,7 @@ export const EqualizerModal: React.FC<EqualizerModalProps> = ({
 						</div>
 						<div>
 							<h2 className="text-base font-semibold text-white flex items-center gap-2">
-								听感调音台与 DSP 声场
+								EQ与DSP
 								<span
 									className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
 										anyFxOn
@@ -339,7 +339,7 @@ export const EqualizerModal: React.FC<EqualizerModalProps> = ({
 								</span>
 							</h2>
 							<p className="text-xs text-muted-foreground mt-0.5">
-								心理声学虚拟低音 · 4x 过采样胆机偶次谐波 · 真脉冲卷积混响 · M/S 人声润泽
+								心理声学虚拟低音 · 2x 过采样胆机偶次谐波 · 真脉冲卷积混响 · M/S 人声润泽
 							</p>
 						</div>
 					</div>
@@ -361,7 +361,7 @@ export const EqualizerModal: React.FC<EqualizerModalProps> = ({
 						<div className="flex items-center justify-between">
 							<span className="text-xs font-semibold text-white flex items-center gap-1.5">
 								<Flame className="w-3.5 h-3.5 text-[#00AEEC]" />
-								<span>一键听感氛围场景</span>
+								<span>氛围场景</span>
 							</span>
 							<span className="text-[11px] text-[#00AEEC]">
 								{settings.activeFlavorId === 'custom'
@@ -452,7 +452,7 @@ export const EqualizerModal: React.FC<EqualizerModalProps> = ({
 									</span>
 								</div>
 								<p className="text-[10px] text-muted-foreground leading-snug">
-									4x 过采样电子管偶次谐波，温润醇厚
+									2x 过采样电子管偶次谐波，温润醇厚
 								</p>
 								<input
 									type="range"

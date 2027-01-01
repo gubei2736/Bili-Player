@@ -10,6 +10,23 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager};
 
 pub fn run() {
+    // Windows 后台防卡顿核心配置：
+    // 1. 豁免 Windows EcoQoS 效率模式降频并提升主进程优先级，防止切换其他应用后音频断流；
+    // 2. 全局统一注入 WebView2 启动参数（所有窗口共享同一数据目录，必须保持参数完全一致，
+    //    同时保留 wry 默认禁用项），关闭窗口被遮挡时的渲染进程降频与定时器节流。
+    #[cfg(target_os = "windows")]
+    {
+        window_ext::configure_audio_realtime_process();
+        const AUDIO_SMOOTH_ARGS: &str = "--disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-timer-throttling --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling";
+        let merged_args = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+            Ok(existing) if !existing.trim().is_empty() => {
+                format!("{} {}", existing.trim(), AUDIO_SMOOTH_ARGS)
+            }
+            _ => AUDIO_SMOOTH_ARGS.to_string(),
+        };
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged_args);
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_sql::Builder::default().build())
         .plugin(tauri_plugin_store::Builder::default().build())

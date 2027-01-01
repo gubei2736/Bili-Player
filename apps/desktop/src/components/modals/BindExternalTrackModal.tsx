@@ -17,6 +17,7 @@ import {
 import {
 	bilibiliApi,
 	buildBilibiliTrackFromExternal,
+	formatExternalTrackSearchKeyword,
 	useExternalBindingsStore,
 	useQueueStore,
 	type BilibiliSearchVideo,
@@ -120,8 +121,7 @@ export const BindExternalTrackModal: React.FC<BindExternalTrackModalProps> = ({
 
 	useEffect(() => {
 		if (isOpen && track) {
-			const primaryArtist = track.artists?.[0] || track.artist || ''
-			const initialKw = `${track.title} ${primaryArtist}`.trim()
+			const initialKw = formatExternalTrackSearchKeyword(track)
 			setKeyword(initialKw)
 			setResults([])
 			setError(null)

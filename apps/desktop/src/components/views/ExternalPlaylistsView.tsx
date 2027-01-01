@@ -23,6 +23,7 @@ import {
 import {
 	bilibiliApi,
 	buildBilibiliTrackFromExternal,
+	formatExternalTrackSearchKeyword,
 	neteaseAuthApi,
 	parseDurationString,
 	qqMusicAuthApi,
@@ -372,8 +373,7 @@ export const ExternalPlaylistsView: React.FC<ExternalPlaylistsViewProps> = ({
 					currentTitle: item.title,
 				})
 
-				const primaryArtist = item.artists?.[0] || item.artist || ''
-				const keyword = `${item.title} ${primaryArtist}`.trim()
+				const keyword = formatExternalTrackSearchKeyword(item)
 
 				let foundBinding = false
 				if (keyword) {

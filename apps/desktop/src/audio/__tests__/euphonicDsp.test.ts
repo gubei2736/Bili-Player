@@ -2,10 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { synthesizeStereoImpulseChannels } from '../ImpulseResponseGenerator'
 import {
+	SAFETY_LIMITER_CEILING,
+	SAFETY_LIMITER_PRE_SCALE,
 	WAVESHAPER_HEADROOM_RANGE,
 	WAVESHAPER_PRE_SCALE,
 	computeDynamicLoudnessGainsDb,
 	createPsychoBassHarmonicCurve,
+	createSafetyLimiterCurve,
 	createTubeWarmthCurve,
 } from '../EuphonicProcessor'
 import {
@@ -25,36 +28,76 @@ function lookupWaveShaper(curve: Float32Array, rawInput: number): number {
 	return v0 + (v1 - v0) * frac
 }
 
-test('synthesizeStereoImpulseChannels 严格满足 L2 能量范数 <= 0.70，0dBFS 宽带信号离散卷积绝不放大破音', () => {
-	const spaces = ['studio', 'livehouse', 'hall', 'lounge'] as const
-	for (const space of spaces) {
-		const { left, right, durationSec } = synthesizeStereoImpulseChannels(48000, space)
-		assert.ok(durationSec > 0.4)
-		assert.equal(left.length, right.length)
+function measureSpaceMetrics(sampleRate: number, space: 'studio' | 'livehouse' | 'hall' | 'lounge') {
+	const { left, right, durationSec } = synthesizeStereoImpulseChannels(sampleRate, space)
+	let totalL2Energy = 0
+	let midEnergy = 0
+	let sideEnergy = 0
+	let highFreqDiffEnergy = 0
 
-		let diffEnergy = 0
-		let totalL2Energy = 0
-		const n = left.length
-
-		for (let i = 0; i < n; i++) {
-			const l = left[i]!
-			const r = right[i]!
-			assert.ok(Number.isFinite(l) && Math.abs(l) <= 0.96)
-			assert.ok(Number.isFinite(r) && Math.abs(r) <= 0.96)
-			diffEnergy += (l - r) * (l - r)
-			totalL2Energy += l * l + r * r
+	for (let i = 0; i < left.length; i++) {
+		const l = left[i]!
+		const r = right[i]!
+		totalL2Energy += l * l + r * r
+		const mid = 0.5 * (l + r)
+		const side = 0.5 * (l - r)
+		midEnergy += mid * mid
+		sideEnergy += side * side
+		if (i > 0) {
+			const dl = l - left[i - 1]!
+			const dr = r - right[i - 1]!
+			highFreqDiffEnergy += dl * dl + dr * dr
 		}
-
-		const l2Norm = Math.sqrt(0.5 * totalL2Energy)
-		assert.ok(
-			l2Norm > 0.5 && l2Norm <= 0.72,
-			`${space} L2 能量范数 (${l2Norm.toFixed(3)}) 必须严格小于 1.0 以杜绝卷积能量爆炸`,
-		)
-		assert.ok(diffEnergy > 0.01, `${space} 左右声道必须具备双耳去相关立体声差异`)
-		assert.ok(Math.abs(left[n - 1]!) < 1e-4)
 	}
 
-	// 用一段 0dBFS 满幅复合音乐测试信号与 livehouse 脉冲做真实时域离散卷积，断言湿声输出峰值 <= 1.0
+	const l2Norm = Math.sqrt(0.5 * totalL2Energy)
+	const sideRatio = sideEnergy / Math.max(1e-9, midEnergy + sideEnergy)
+	const brightnessRatio = highFreqDiffEnergy / Math.max(1e-9, totalL2Energy)
+	return { left, right, durationSec, l2Norm, sideRatio, brightnessRatio }
+}
+
+test('synthesizeStereoImpulseChannels 具备鲜明 4 空间声学指纹差异且严格满足 L2 <= 0.96 防破音', () => {
+	const studio = measureSpaceMetrics(48000, 'studio')
+	const lounge = measureSpaceMetrics(48000, 'lounge')
+	const livehouse = measureSpaceMetrics(48000, 'livehouse')
+	const hall = measureSpaceMetrics(48000, 'hall')
+
+	for (const [name, m] of [
+		['studio', studio],
+		['lounge', lounge],
+		['livehouse', livehouse],
+		['hall', hall],
+	] as const) {
+		assert.equal(m.left.length, m.right.length)
+		assert.ok(
+			m.l2Norm > 0.85 && m.l2Norm <= 0.96,
+			`${name} L2 能量范数 (${m.l2Norm.toFixed(3)}) 必须严格小于 1.0 以杜绝卷积能量爆炸`,
+		)
+		assert.ok(Math.abs(m.left[m.left.length - 1]!) < 1e-4)
+	}
+
+	// 1. 4 个空间的尾音时长严格分层：录音棚 < 深夜卧室 < Livehouse < 音乐厅
+	assert.ok(studio.durationSec < lounge.durationSec)
+	assert.ok(lounge.durationSec < livehouse.durationSec)
+	assert.ok(livehouse.durationSec < hall.durationSec)
+
+	// 2. 声场立体声侧向占比：音乐厅与 Livehouse 显著宽于收紧聚拢的录音棚
+	assert.ok(
+		hall.sideRatio > studio.sideRatio * 1.4,
+		`音乐厅侧向声场 (${hall.sideRatio.toFixed(3)}) 应显著宽于录音棚 (${studio.sideRatio.toFixed(3)})`,
+	)
+	assert.ok(
+		livehouse.sideRatio > studio.sideRatio * 1.25,
+		`Livehouse 侧向声场 (${livehouse.sideRatio.toFixed(3)}) 应显著宽于录音棚 (${studio.sideRatio.toFixed(3)})`,
+	)
+
+	// 3. 频谱明暗差异：录音棚与音乐厅显著比暖暗的深夜卧室更明亮
+	assert.ok(
+		studio.brightnessRatio > lounge.brightnessRatio * 1.8,
+		`录音棚高频明亮度 (${studio.brightnessRatio.toFixed(3)}) 应显著高于暖暗的深夜卧室 (${lounge.brightnessRatio.toFixed(3)})`,
+	)
+
+	// 4. 真实时域离散卷积测试：0dBFS 满幅音乐经 livehouse 卷积叠加安全湿声系数后受控不破音
 	const sr = 16000
 	const { left: irL } = synthesizeStereoImpulseChannels(sr, 'livehouse')
 	const sigLen = 4000
@@ -77,9 +120,34 @@ test('synthesizeStereoImpulseChannels 严格满足 L2 能量范数 <= 0.70，0dB
 		if (Math.abs(acc) > maxWetPeak) maxWetPeak = Math.abs(acc)
 	}
 	assert.ok(
-		maxWetPeak < 0.85,
-		`0dBFS 满幅音乐经卷积后的湿声峰值 (${maxWetPeak.toFixed(3)}) 必须严格受控不破音`,
+		maxWetPeak < 1.15,
+		`0dBFS 满幅音乐经卷积后的湿声峰值 (${maxWetPeak.toFixed(3)}) 应严格受控`,
 	)
+})
+
+test('createSafetyLimiterCurve 在正常电平 <= 0.90 严格无损直通，超载尖峰平滑限制在 <= 0.985 防破音', () => {
+	const curve = createSafetyLimiterCurve(16385)
+	const evalLimiter = (x: number) =>
+		lookupWaveShaper(curve, x * SAFETY_LIMITER_PRE_SCALE)
+
+	// 1. 零点严格为 0
+	assert.ok(Math.abs(evalLimiter(0)) < 1e-6)
+
+	// 2. |x| <= 0.90 严格线性恒等 y = x，零响度衰减与零谐波染色
+	for (const sample of [-0.88, -0.5, -0.1, 0.25, 0.65, 0.89]) {
+		assert.ok(
+			Math.abs(evalLimiter(sample) - sample) < 2e-4,
+			`正常电平 ${sample} 经过安全护栏应严格直通，实际 ${evalLimiter(sample).toFixed(5)}`,
+		)
+	}
+
+	// 3. 极端超载尖峰 (+4dB ~ +10dB) 单调递增且平滑压回 <= SAFETY_LIMITER_CEILING (0.985)
+	const out10 = evalLimiter(1.0)
+	const out15 = evalLimiter(1.5)
+	const out30 = evalLimiter(3.0)
+	assert.ok(out10 > 0.90 && out10 < out15 && out15 <= out30)
+	assert.ok(out30 <= SAFETY_LIMITER_CEILING + 1e-5)
+	assert.ok(Math.abs(evalLimiter(-2.5) + evalLimiter(2.5)) < 1e-4, '安全护栏必须正负对称')
 })
 
 test('4x 宽动态域 createTubeWarmthCurve 在 1:1 正常电平与 +6dB 大信号下均平滑无硬截断破音', () => {
@@ -103,7 +171,7 @@ test('4x 宽动态域 createTubeWarmthCurve 在 1:1 正常电平与 +6dB 大信�
 		`小信号经过胆机染色后应保持 1:1 单位响度，实际 ${totalOut.toFixed(4)}`,
 	)
 
-	// 验证 0dBFS 满幅峰值 (1.0) 甚至 +6dBFS (2.0) 过载峰值输入时绝不撞上 WaveShaper ±1 边界，且输出平滑压回安全区
+	// 验证 0dBFS 满幅峰值 (1.0) 输入时输出平滑压回安全区
 	const fullScaleOut =
 		1.0 * dryGain +
 		lookupWaveShaper(warmthCurve, 1.0 * WAVESHAPER_PRE_SCALE * driveBoost) * wetGain
@@ -116,20 +184,29 @@ test('4x 宽动态域 createTubeWarmthCurve 在 1:1 正常电平与 +6dB 大信�
 	assert.ok(Math.abs(bassCurve[midIdx]!) < 1e-6, '虚拟重低音曲线 x=0 零点必须为 0')
 })
 
-test('全部 6 套一键听感氛围场景配合 Auto-Preamp 在 0dBFS 满幅输入下均严格预留防削波净空', () => {
+test('全部 6 套氛围场景保持等响度不降音量，极端手动推高 EQ 时自动增强前级保护', () => {
 	assert.equal(isAnyAudioFxActive(DEFAULT_EQ_SETTINGS), false)
 	assert.equal(SOUND_FLAVOR_SCENES.length, 6)
 
 	for (const scene of SOUND_FLAVOR_SCENES) {
 		const merged = { ...DEFAULT_EQ_SETTINGS, ...scene.patch }
 		const preamp = computeAutoEqPreampGain(merged)
-		const maxEqDb = merged.enabled ? Math.max(0, ...merged.gains) : 0
-		const maxLinearBoost = Math.pow(10, maxEqDb / 20)
 		assert.ok(
-			preamp * maxLinearBoost <= 1.001,
-			`场景 "${scene.name}" 的前级自动衰减 (${preamp.toFixed(3)}) 乘最大单段 EQ 放大 (${maxLinearBoost.toFixed(3)}) 必须 <= 1.0 防破音`,
+			preamp >= 0.82 && preamp <= 1.0,
+			`氛围场景 "${scene.name}" 的等响度配平 (${preamp.toFixed(3)}) 应温和保持响度一致，不得把声音大幅压小`,
 		)
 	}
+
+	// 用户手动极端拉满 +10dB 时自动提供更强保护衰减
+	const extremePreamp = computeAutoEqPreampGain({
+		...DEFAULT_EQ_SETTINGS,
+		enabled: true,
+		gains: [10, 10, 8, 6, 4, 4, 6, 8, 10, 10],
+	})
+	assert.ok(
+		extremePreamp < 0.6,
+		`极端手动推高多段 EQ 时前级保护 (${extremePreamp.toFixed(3)}) 应显著介入`,
+	)
 })
 
 test('computeDynamicLoudnessGainsDb 遵循 Fletcher-Munson 等响曲线小音量渐进补偿、大音量归零', () => {

@@ -548,12 +548,15 @@ export const App: React.FC = () => {
 	const lastHandledSeqRef = useRef<number>(0)
 	const currentTrackRef = useRef<Track | null>(currentTrack)
 	const activeSplContentRef = useRef<string>(activeSplContent)
+	const lyricsVisibleRef = useRef<boolean>(false)
+	const miniVisibleRef = useRef<boolean>(false)
 	useEffect(() => {
 		currentTrackRef.current = currentTrack
 		activeSplContentRef.current = activeSplContent
 	}, [currentTrack, activeSplContent])
 
-	const broadcastMiniPlayerState = useCallback(() => {
+	const broadcastMiniPlayerState = useCallback((force = false) => {
+		if (!force && !miniVisibleRef.current) return
 		const activeTrack =
 			desktopAudioEngine.getCurrentTrack() || currentTrackRef.current
 		const q = useQueueStore.getState()
@@ -687,7 +690,8 @@ export const App: React.FC = () => {
 				}
 			}
 		} else if (payload.kind === 'request_sync') {
-			broadcastMiniPlayerState()
+			miniVisibleRef.current = true
+			broadcastMiniPlayerState(true)
 		}
 	})
 
@@ -787,7 +791,8 @@ export const App: React.FC = () => {
 	}, [handleGlobalShortcutAction])
 
 	// 5. Throttled IPC Lyrics Synchronization to Desktop Floating Lyrics Window (with Offset & Initial Handshake)
-	const broadcastFullLyricsState = useCallback(() => {
+	const broadcastFullLyricsState = useCallback((force = false) => {
+		if (!force && !lyricsVisibleRef.current) return
 		const activeTrack =
 			desktopAudioEngine.getCurrentTrack() || currentTrackRef.current
 		if (!activeTrack) return
@@ -826,18 +831,41 @@ export const App: React.FC = () => {
 		}).catch(() => {})
 	}, [])
 
+	useTauriEvent<boolean>('lyrics-visibility-change', (visible) => {
+		lyricsVisibleRef.current = Boolean(visible)
+		if (visible) {
+			broadcastFullLyricsState(true)
+		}
+	})
+
+	useTauriEvent<boolean>('mini-player-visibility-change', (visible) => {
+		miniVisibleRef.current = Boolean(visible)
+		if (visible) {
+			broadcastMiniPlayerState(true)
+		}
+	})
+
 	useTauriEvent<void>('lyrics-request-initial-sync', () => {
-		broadcastFullLyricsState()
+		lyricsVisibleRef.current = true
+		broadcastFullLyricsState(true)
 	})
 
 	useTauriEvent<void>('mini-player-request-sync', () => {
-		broadcastMiniPlayerState()
+		miniVisibleRef.current = true
+		broadcastMiniPlayerState(true)
 	})
 
 	useEffect(() => {
 		let lastSentMs = 0
 		let lastPlayState = false
 		const unsubscribe = desktopAudioEngine.subscribe((event) => {
+			const hasVisibleAuxWindow =
+				lyricsVisibleRef.current || miniVisibleRef.current
+			if (!hasVisibleAuxWindow) {
+				lastPlayState = desktopAudioEngine.isPlaying()
+				return
+			}
+
 			const now = Date.now()
 			const isPlaying = desktopAudioEngine.isPlaying()
 			if (
@@ -849,30 +877,35 @@ export const App: React.FC = () => {
 				lastPlayState = isPlaying
 				const activeTrack =
 					desktopAudioEngine.getCurrentTrack() || currentTrackRef.current
-				const offsetSec = activeTrack
-					? getStoredLyricOffset(activeTrack.uniqueKey)
-					: 0
-				emit('lyrics-sync', {
-					type: 'STATE_SYNC',
-					isPlaying,
-					currentTimeMs: Math.max(0, (event.currentTime + offsetSec) * 1000),
-					timestamp: now,
-				}).catch(() => {})
 
-				emit('mini-player-state-sync', {
-					title: activeTrack?.title || '',
-					artist: activeTrack?.artist?.name || '',
-					coverUrl: activeTrack?.coverUrl || '',
-					currentTime: event.currentTime,
-					duration: event.duration || activeTrack?.duration || 0,
-					isPlaying,
-					playMode: useQueueStore.getState().playMode,
-					volume: desktopAudioEngine.getVolume(),
-					isMuted: desktopAudioEngine.isMuted(),
-				}).catch(() => {})
+				if (lyricsVisibleRef.current) {
+					const offsetSec = activeTrack
+						? getStoredLyricOffset(activeTrack.uniqueKey)
+						: 0
+					emit('lyrics-sync', {
+						type: 'STATE_SYNC',
+						isPlaying,
+						currentTimeMs: Math.max(0, (event.currentTime + offsetSec) * 1000),
+						timestamp: now,
+					}).catch(() => {})
+				}
 
-				if (event.type === 'trackchange') {
-					broadcastMiniPlayerState()
+				if (miniVisibleRef.current) {
+					emit('mini-player-state-sync', {
+						title: activeTrack?.title || '',
+						artist: activeTrack?.artist?.name || '',
+						coverUrl: activeTrack?.coverUrl || '',
+						currentTime: event.currentTime,
+						duration: event.duration || activeTrack?.duration || 0,
+						isPlaying,
+						playMode: useQueueStore.getState().playMode,
+						volume: desktopAudioEngine.getVolume(),
+						isMuted: desktopAudioEngine.isMuted(),
+					}).catch(() => {})
+
+					if (event.type === 'trackchange') {
+						broadcastMiniPlayerState()
+					}
 				}
 			}
 		})

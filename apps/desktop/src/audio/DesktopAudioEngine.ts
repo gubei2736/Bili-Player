@@ -9,7 +9,9 @@ import {
 import { SpatialSurroundProcessor } from './SpatialSurroundProcessor'
 import {
 	EuphonicProcessor,
+	SAFETY_LIMITER_PRE_SCALE,
 	computeDynamicLoudnessGainsDb,
+	createSafetyLimiterCurve,
 } from './EuphonicProcessor'
 
 export interface AudioEngineContract {
@@ -87,9 +89,11 @@ export class DesktopAudioEngine implements AudioEngineContract {
 	private gainNode: GainNode | null = null
 	private compressorNode: DynamicsCompressorNode | null = null
 
-	// 夜间小音量动态等响度补偿滤波器 (Fletcher-Munson ISO 226) 与末端主音量总控
+	// 夜间小音量动态等响度补偿滤波器 (Fletcher-Munson ISO 226)、临界透明峰值护栏与末端主音量总控
 	private loudnessLowShelf: BiquadFilterNode | null = null
 	private loudnessHighShelf: BiquadFilterNode | null = null
+	private safetyLimiterPreGain: GainNode | null = null
+	private safetyLimiterNode: WaveShaperNode | null = null
 	private masterVolumeNode: GainNode | null = null
 	private dynamicLoudnessEnabled = false
 	private analyserNode: AnalyserNode | null = null
@@ -186,7 +190,12 @@ export class DesktopAudioEngine implements AudioEngineContract {
 			window.AudioContext ||
 			(window as unknown as { webkitAudioContext: typeof AudioContext })
 				.webkitAudioContext
-		this.audioCtx = new AudioCtxClass()
+		// 使用 'playback' 大缓冲模式，大幅提升系统切后台/打开其他重负载软件时的 WASAPI 音频抗卡顿能力
+		try {
+			this.audioCtx = new AudioCtxClass({ latencyHint: 'playback' })
+		} catch {
+			this.audioCtx = new AudioCtxClass()
+		}
 
 		// 1. 初始化双 Audio 槽位的 MediaElementSourceNode 与独立的 FadeGainNode
 		// Web Audio 挂载后将 HTMLAudioElement.volume 固定为 1.0 满幅进入 DSP 链路，
@@ -322,11 +331,24 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		this.compressorNode.connect(this.loudnessLowShelf)
 		this.loudnessLowShelf.connect(this.loudnessHighShelf)
 
+		// 8.8 临界透明安全峰值护栏 (|x| <= 0.90 严格恒等无损直通，仅对极端尖峰光滑压至 <= 0.985 防破音)
+		this.safetyLimiterPreGain = this.audioCtx.createGain()
+		this.safetyLimiterPreGain.gain.setValueAtTime(
+			SAFETY_LIMITER_PRE_SCALE,
+			this.audioCtx.currentTime,
+		)
+		this.safetyLimiterNode = this.audioCtx.createWaveShaper()
+		this.safetyLimiterNode.curve = createSafetyLimiterCurve()
+		this.safetyLimiterNode.oversample = '2x'
+
+		this.loudnessHighShelf.connect(this.safetyLimiterPreGain)
+		this.safetyLimiterPreGain.connect(this.safetyLimiterNode)
+
 		// 9. AnalyserNode (置于末端主音量衰减前，使小音量下频谱可视化依然饱满跳动)
 		this.analyserNode = this.audioCtx.createAnalyser()
 		this.analyserNode.fftSize = 256
 		this.analyserNode.smoothingTimeConstant = 0.8
-		this.loudnessHighShelf.connect(this.analyserNode)
+		this.safetyLimiterNode.connect(this.analyserNode)
 
 		// 10. 末端主音量控制节点 -> 输出到最终系统声卡
 		this.masterVolumeNode = this.audioCtx.createGain()

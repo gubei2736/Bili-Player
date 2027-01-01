@@ -12,6 +12,7 @@ import {
 } from '../api/qqmusic/auth'
 import {
 	buildBilibiliTrackFromExternal,
+	formatExternalTrackSearchKeyword,
 	useExternalBindingsStore,
 	useExternalMusicStore,
 } from '../stores/useExternalMusicStore'
@@ -59,6 +60,41 @@ test('QQ 音乐 hash33 / g_tk / ptuiCB 解析与封面 HTTPS 归一化正确', (
 	assert.equal(
 		normalizeExternalImageUrl('//y.gtimg.cn/music/cover.jpg'),
 		'https://y.gtimg.cn/music/cover.jpg',
+	)
+})
+
+test('formatExternalTrackSearchKeyword 统一输出 曲名-歌手 搜索关键词', () => {
+	assert.equal(
+		formatExternalTrackSearchKeyword({
+			title: '晴天',
+			artist: '周杰伦',
+			artists: ['周杰伦'],
+		}),
+		'晴天-周杰伦',
+	)
+	assert.equal(
+		formatExternalTrackSearchKeyword({
+			title: '  珊瑚海 ',
+			artist: '周杰伦 / 梁心颐',
+			artists: ['周杰伦', '梁心颐'],
+		}),
+		'珊瑚海-周杰伦',
+	)
+	assert.equal(
+		formatExternalTrackSearchKeyword({
+			title: '夜曲',
+			artist: '未知歌手',
+			artists: [],
+		}),
+		'夜曲',
+	)
+	assert.equal(
+		formatExternalTrackSearchKeyword({
+			title: '稻香',
+			artist: '',
+			artists: [],
+		}),
+		'稻香',
 	)
 })
 
