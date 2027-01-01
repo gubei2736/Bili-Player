@@ -2,6 +2,7 @@ import type { Track } from '@bbplayer/shared-core'
 import { logDebug, logError, logMultipart } from '../utils/debugLogger'
 import {
 	getEqualizerSettings,
+	computeAutoEqPreampGain,
 	EQ_FREQUENCIES,
 	type EqualizerSettings,
 } from './equalizerSettings'
@@ -347,6 +348,13 @@ export class DesktopAudioEngine implements AudioEngineContract {
 
 		const now = this.audioCtx.currentTime
 
+		// 0. 自动防削波前级净空预衰减 (Auto-Preamp Headroom Trim)：
+		// 当启用 10 段正增益 EQ 或前置 Crossfeed 时自动按最大抬升量预留净空，彻底杜绝 0dBFS 音源削波破音
+		if (this.eqInputNode) {
+			const autoPreamp = computeAutoEqPreampGain(s)
+			this.eqInputNode.gain.setTargetAtTime(autoPreamp, now, 0.03)
+		}
+
 		// 1. Crossfeed 旁通与启用平滑切换
 		// 防叠加保护：当后端耳机空间环绕开启时，自动旁通前置重复的 Crossfeed，杜绝双重交叉延迟导致高频发闷
 		const isHeadphoneSpatialActive = Boolean(
@@ -402,13 +410,20 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		}
 
 		if (this.loudnessLowShelf && this.loudnessHighShelf) {
-			if (this.dynamicLoudnessEnabled) {
+			if (this.dynamicLoudnessEnabled && !this.currentMuted && effectiveVol > 0.001) {
 				const { lowShelfDb, highShelfDb } = computeDynamicLoudnessGainsDb(
 					effectiveVol,
 					this.currentMuted,
 				)
-				this.loudnessLowShelf.gain.setTargetAtTime(lowShelfDb, now, 0.05)
-				this.loudnessHighShelf.gain.setTargetAtTime(highShelfDb, now, 0.05)
+				// 硬安全边界：保证等响度提升后乘末端 effectiveVol 的总峰值放大倍数绝不超过 0.94 (-0.5dBFS)
+				const maxAllowedBoostDb = Math.max(
+					0,
+					20 * Math.log10(0.94 / Math.max(0.02, effectiveVol)),
+				)
+				const safeLowDb = Math.min(lowShelfDb, maxAllowedBoostDb)
+				const safeHighDb = Math.min(highShelfDb, maxAllowedBoostDb)
+				this.loudnessLowShelf.gain.setTargetAtTime(safeLowDb, now, 0.05)
+				this.loudnessHighShelf.gain.setTargetAtTime(safeHighDb, now, 0.05)
 			} else {
 				this.loudnessLowShelf.gain.setTargetAtTime(0, now, 0.04)
 				this.loudnessHighShelf.gain.setTargetAtTime(0, now, 0.04)

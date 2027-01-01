@@ -8,7 +8,11 @@ interface SpaceAcousticModel {
 	tailDampingHz: number // 混响尾端高频吸收截止频率
 	earlyTapsL: Array<[number, number]> // [timeSec, amplitude]
 	earlyTapsR: Array<[number, number]>
-	targetRms: number // 统一输出能量校准目标
+	/**
+	 * 离散卷积单声道等效 L2 能量范数目标 sqrt(0.5 * sum(L^2 + R^2))。
+	 * 数学上 L2 范数 <= 1.0 才能保证 0dBFS 宽带音乐卷积后平均功率不放大、绝不炸音削波！
+	 */
+	targetL2Norm: number
 }
 
 const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
@@ -30,7 +34,7 @@ const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
 			[0.034, 0.29],
 			[0.047, -0.21],
 		],
-		targetRms: 0.085,
+		targetL2Norm: 0.68,
 	},
 	livehouse: {
 		durationSec: 1.15,
@@ -52,7 +56,7 @@ const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
 			[0.064, -0.29],
 			[0.086, 0.23],
 		],
-		targetRms: 0.078,
+		targetL2Norm: 0.66,
 	},
 	hall: {
 		durationSec: 1.9,
@@ -74,7 +78,7 @@ const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
 			[0.088, 0.26],
 			[0.117, -0.21],
 		],
-		targetRms: 0.068,
+		targetL2Norm: 0.64,
 	},
 	lounge: {
 		durationSec: 0.85,
@@ -92,13 +96,10 @@ const SPACE_MODELS: Record<ReverbSpaceType, SpaceAcousticModel> = {
 			[0.031, -0.34],
 			[0.046, 0.25],
 		],
-		targetRms: 0.082,
+		targetL2Norm: 0.68,
 	},
 }
 
-/**
- * 确定性 Mulberry32 伪随机数生成器，保证每次合成的脉冲响应稳定一致且左右声道完全正交去相关。
- */
 function createMulberry32(seed: number): () => number {
 	let a = seed >>> 0
 	return () => {
@@ -112,7 +113,7 @@ function createMulberry32(seed: number): () => number {
 
 /**
  * 在内存中纯数学合成高密度双耳去相关立体声空间脉冲响应 (IR)。
- * 包含非公倍早期反射簇 + 随时间高频空气阻尼吸收的漫射尾音，消除裸 DelayNode 的塑料空桶感。
+ * 采用严格的 L2 范数单位能量归一化（而非每样本 RMS），从数学根源杜绝长卷积求和引起的 +20dB 能量爆炸与破音。
  */
 export function synthesizeStereoImpulseChannels(
 	sampleRate: number,
@@ -131,7 +132,6 @@ export function synthesizeStereoImpulseChannels(
 
 	let lpStateL = 0
 	let lpStateR = 0
-	// 微弱高通状态消除混响尾音超低频直流淤积
 	let hpPrevInL = 0
 	let hpPrevOutL = 0
 	let hpPrevInR = 0
@@ -139,7 +139,6 @@ export function synthesizeStereoImpulseChannels(
 	const hpAlpha = Math.exp((-2 * Math.PI * 130) / sr)
 
 	const tailSpan = Math.max(1, totalSamples - preDelaySamples)
-	// 漫射建立柔和淡入包络 (18ms)，避免混响突兀撞击直达声
 	const buildUpSamples = Math.max(1, Math.floor(sr * 0.018))
 
 	for (let i = preDelaySamples; i < totalSamples; i++) {
@@ -150,13 +149,11 @@ export function synthesizeStereoImpulseChannels(
 		const buildUp = relIdx < buildUpSamples ? relIdx / buildUpSamples : 1.0
 		const decayEnv = Math.exp(-model.decayRate * tSec) * buildUp
 
-		// 随时间推进模拟空气对高频的渐进吸收，尾音丝滑温暖不刺耳
 		const cutoffHz =
 			model.initialDampingHz +
 			(model.tailDampingHz - model.initialDampingHz) * Math.pow(progress, 0.75)
 		const lpCoeff = 1 - Math.exp((-2 * Math.PI * cutoffHz) / sr)
 
-		// 双高斯近似白噪声 (三均匀分布均值，峰值自然圆润)
 		const whiteL = (randL() + randL() + randL()) * 0.6667 - 1.0
 		const whiteR = (randR() + randR() + randR()) * 0.6667 - 1.0
 
@@ -175,7 +172,6 @@ export function synthesizeStereoImpulseChannels(
 		right[i] = hpPrevOutR
 	}
 
-	// 叠加不对称物理早期反射簇（经过短三角窗微柔化避免尖锐脉冲毛刺）
 	const injectEarlyTaps = (
 		buf: Float32Array,
 		taps: Array<[number, number]>,
@@ -187,7 +183,7 @@ export function synthesizeStereoImpulseChannels(
 				const idx = center + k
 				if (idx >= 0 && idx < buf.length) {
 					const weight = 1 - Math.abs(k) / (spread + 1)
-					buf[idx] += amp * weight * 0.35
+					buf[idx] += amp * weight * 0.08
 				}
 			}
 		}
@@ -196,7 +192,7 @@ export function synthesizeStereoImpulseChannels(
 	injectEarlyTaps(left, model.earlyTapsL)
 	injectEarlyTaps(right, model.earlyTapsR)
 
-	// 末端 25ms 余弦窗平滑收尾，彻底杜绝截断噪声
+	// 末端 25ms 余弦窗平滑收尾
 	const fadeOutLen = Math.min(totalSamples, Math.floor(sr * 0.025))
 	for (let k = 0; k < fadeOutLen; k++) {
 		const idx = totalSamples - fadeOutLen + k
@@ -205,17 +201,18 @@ export function synthesizeStereoImpulseChannels(
 		right[idx] *= w
 	}
 
-	// 统一 RMS 能量归一化，确保切换不同空间时响度平稳
-	let sumSq = 0
+	// 核心防破音：按单声道等效 L2 能量范数 sqrt(0.5 * sum(L^2 + R^2)) 归一化到 targetL2Norm (< 1.0)
+	// 使得任意采样率与混响时长下的卷积输出功率恒等于 targetL2Norm^2 * 输入功率，绝不产生增益爆炸
+	let totalEnergy = 0
 	for (let i = 0; i < totalSamples; i++) {
-		sumSq += left[i]! * left[i]! + right[i]! * right[i]!
+		totalEnergy += left[i]! * left[i]! + right[i]! * right[i]!
 	}
-	const currentRms = Math.sqrt(sumSq / (totalSamples * 2))
-	if (currentRms > 1e-6) {
-		const scale = model.targetRms / currentRms
+	const currentL2Norm = Math.sqrt(0.5 * totalEnergy)
+	if (currentL2Norm > 1e-8) {
+		const scale = model.targetL2Norm / currentL2Norm
 		for (let i = 0; i < totalSamples; i++) {
-			left[i] = Math.max(-0.98, Math.min(0.98, left[i]! * scale))
-			right[i] = Math.max(-0.98, Math.min(0.98, right[i]! * scale))
+			left[i] = Math.max(-0.95, Math.min(0.95, left[i]! * scale))
+			right[i] = Math.max(-0.95, Math.min(0.95, right[i]! * scale))
 		}
 	}
 

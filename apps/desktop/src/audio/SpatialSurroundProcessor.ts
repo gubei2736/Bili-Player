@@ -778,11 +778,11 @@ export class SpatialSurroundProcessor {
 
 			const mode: SpatialHeadphoneMode = settings.spatialHeadphoneMode || 'dts'
 
-			// 4 个子引擎独立互斥切换：选中的平滑升至 1.0，其余平滑静音至 0.0
-			this.hrtfSubGain.gain.setTargetAtTime(mode === 'hrtf' ? 1.0 : 0.0, now, rampTime)
-			this.dtsSubGain.gain.setTargetAtTime(mode === 'dts' ? 1.0 : 0.0, now, rampTime)
-			this.hesuviSubGain.gain.setTargetAtTime(mode === 'hesuvi' ? 1.0 : 0.0, now, rampTime)
-			this.eightDSubGain.gain.setTargetAtTime(mode === '8d' ? 1.0 : 0.0, now, rampTime)
+			// 4 个子引擎独立互斥切换：预留防削波安全净空系数 (Headroom Trim)，避免双耳交叉、耳廓共振与低频搁架叠加超 0dBFS
+			this.hrtfSubGain.gain.setTargetAtTime(mode === 'hrtf' ? 0.72 : 0.0, now, rampTime)
+			this.dtsSubGain.gain.setTargetAtTime(mode === 'dts' ? 0.66 : 0.0, now, rampTime)
+			this.hesuviSubGain.gain.setTargetAtTime(mode === 'hesuvi' ? 0.78 : 0.0, now, rampTime)
+			this.eightDSubGain.gain.setTargetAtTime(mode === '8d' ? 0.86 : 0.0, now, rampTime)
 
 			if (mode === '8d') {
 				this.orbitSpeedSeconds = typeof settings.spatial8dSpeed === 'number'
@@ -793,9 +793,9 @@ export class SpatialSurroundProcessor {
 				this.stop8dLoop()
 			}
 		} else {
-			// 电脑音箱分支 (别套耳机 HRTF)
+			// 电脑音箱分支 (预留 M/S 拉宽与交叉叠加防削波净空 0.76x)
 			this.headphoneBranchGain.gain.setTargetAtTime(0.0, now, rampTime)
-			this.speakerBranchGain.gain.setTargetAtTime(1.0, now, rampTime)
+			this.speakerBranchGain.gain.setTargetAtTime(0.76, now, rampTime)
 			this.hrtfSubGain.gain.setTargetAtTime(0.0, now, rampTime)
 			this.dtsSubGain.gain.setTargetAtTime(0.0, now, rampTime)
 			this.hesuviSubGain.gain.setTargetAtTime(0.0, now, rampTime)

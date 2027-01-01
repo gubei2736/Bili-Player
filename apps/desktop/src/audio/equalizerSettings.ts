@@ -252,6 +252,39 @@ export function isAnyAudioFxActive(s: EqualizerSettings): boolean {
 	)
 }
 
+/**
+ * 计算 10 段均衡器的自动防削波前级预衰减增益 (Auto-Preamp Headroom Gain, 0.25 ~ 1.0)。
+ * 当用户或听感预设推高正增益频段时，自动预留对应动态净空，从源头杜绝 0dBFS 满幅音源叠加削波破音。
+ */
+export function computeAutoEqPreampGain(s: EqualizerSettings): number {
+	let autoTrimDb = 0
+	if (s.enabled && Array.isArray(s.gains)) {
+		let maxPos = 0
+		let posSum = 0
+		for (const g of s.gains) {
+			if (typeof g === 'number' && g > 0) {
+				if (g > maxPos) maxPos = g
+				posSum += g
+			}
+		}
+		if (maxPos > 0) {
+			// 相邻 Q=1.4 滤波器频带存在部分重叠，按最大单段增益 + 相邻协同余量预留净空
+			const extraOverlap = Math.max(0, (posSum - maxPos) * 0.14)
+			autoTrimDb += Math.min(13.0, maxPos + Math.min(2.5, extraOverlap))
+		}
+	}
+	// 开启前置 Crossfeed 时左右叠加峰值最多上升 ~2.2dB，预留对应净空
+	const isHeadphoneSpatial = Boolean(
+		s.spatialSurroundEnabled &&
+			(s.spatialDeviceType || 'headphone') === 'headphone',
+	)
+	if (s.crossfeedEnabled && !isHeadphoneSpatial) {
+		autoTrimDb += 2.2
+	}
+	if (autoTrimDb <= 0.05) return 1.0
+	return Math.pow(10, -autoTrimDb / 20)
+}
+
 const EQ_STORAGE_KEY = 'bbplayer_equalizer_settings_v1'
 
 export function getEqualizerSettings(): EqualizerSettings {
