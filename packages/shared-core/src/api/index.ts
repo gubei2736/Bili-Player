@@ -15,9 +15,11 @@ export * from './netease/crypto'
 export * from './netease/utils'
 export * from './netease/request'
 export * from './netease/api'
+export * from './netease/auth'
 
 // QQ Music
 export * from './qqmusic/api'
+export * from './qqmusic/auth'
 
 // Matcher
 export * from './matcher/matching'

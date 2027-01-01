@@ -5,6 +5,7 @@ import {
 	HardDrive,
 	Library,
 	Heart,
+	Cloud,
 	FolderHeart,
 	History,
 	Palette,
@@ -26,6 +27,7 @@ export type NavTab =
 	| 'library'
 	| 'local'
 	| 'favorites'
+	| 'external'
 	| 'collections'
 	| 'history'
 	| 'skins'
@@ -93,6 +95,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
 	const myMusicGroup: { id: NavTab; label: string; icon: React.ReactNode }[] = [
 		{ id: 'favorites', label: '我的收藏', icon: <Heart className="w-4 h-4" /> },
+		{ id: 'external', label: '外部歌单', icon: <Cloud className="w-4 h-4" /> },
 		{ id: 'collections', label: '追更合集', icon: <FolderHeart className="w-4 h-4" /> },
 		{ id: 'history', label: '收听足迹', icon: <History className="w-4 h-4" /> },
 	]

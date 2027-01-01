@@ -29,6 +29,7 @@ import { getWallpaperFromDb } from './utils/wallpaperStorage'
 import { HistoryHeatmapView } from './components/views/HistoryHeatmapView'
 import { SearchView } from './components/views/SearchView'
 import { FavoritesView } from './components/views/FavoritesView'
+import { ExternalPlaylistsView } from './components/views/ExternalPlaylistsView'
 import { CollectionsView } from './components/views/CollectionsView'
 import { LibraryView } from './components/views/LibraryView'
 import { LocalMusicView } from './components/views/LocalMusicView'
@@ -993,6 +994,13 @@ export const App: React.FC = () => {
 							<FavoritesView
 								onExportTrack={setExportModalTrack}
 								onOpenLoginModal={() => setLoginModalOpen(true)}
+								onBatchExport={(title, tracks) => setBatchExportData({ title, tracks })}
+							/>
+						)}
+
+						{tab === 'external' && (
+							<ExternalPlaylistsView
+								onExportTrack={setExportModalTrack}
 								onBatchExport={(title, tracks) => setBatchExportData({ title, tracks })}
 							/>
 						)}

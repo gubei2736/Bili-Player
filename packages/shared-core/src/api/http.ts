@@ -4,6 +4,7 @@ export interface HttpRequestOptions {
 	body?: any
 	signal?: AbortSignal
 	credentials?: 'omit' | 'same-origin' | 'include'
+	followRedirects?: boolean
 }
 
 export interface HttpResponse<T = any> {
@@ -48,6 +49,7 @@ export class DefaultHttpClient implements IHttpClient {
 			body: options.body,
 			signal: options.signal,
 			credentials: options.credentials,
+			redirect: options.followRedirects === false ? 'manual' : 'follow',
 		})
 
 		return {

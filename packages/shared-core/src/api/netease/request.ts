@@ -69,6 +69,11 @@ const buildRequestPayload = <T extends object>(
 	let body = {}
 	let e_r = false
 
+	const cookieString = cookieObjToString(cookie)
+	if (cookieString && !headers.Cookie) {
+		headers.Cookie = cookieString
+	}
+
 	switch (crypto) {
 		case 'weapi': {
 			const weapiData = { ...data, csrf_token: csrfToken }
@@ -86,12 +91,15 @@ const buildRequestPayload = <T extends object>(
 			break
 		}
 		case 'eapi': {
-			const header = {
+			const header: Record<string, string> = {
 				osver: cookie.osver || '',
 				deviceId: cookie.deviceId || '',
 				os: cookie.os || 'iphone',
 				appver: cookie.appver || '9.0.90',
 				__csrf: csrfToken,
+			}
+			if (cookie.MUSIC_U) {
+				header.MUSIC_U = cookie.MUSIC_U
 			}
 			const eapiData = {
 				...data,
@@ -101,7 +109,7 @@ const buildRequestPayload = <T extends object>(
 			e_r = eapiData.e_r
 			body = Encrypt.eapi(uri, eapiData)
 			url = `${APP_CONF.apiDomain}/eapi/${uri.substring(5)}`
-			headers.Cookie = cookieObjToString(header)
+			headers.Cookie = cookieObjToString({ ...cookie, ...header })
 			break
 		}
 		default:
@@ -158,7 +166,11 @@ const executeFetch = <TReturnBody>(
 
 				const setCookieHeader = res.headers.get('set-cookie') ?? ''
 				const cookies = setCookieHeader
-					? setCookieHeader.split(',').map((c) => c.trim().split(';')[0])
+					? setCookieHeader
+							.split(/\r?\n/)
+							.flatMap((line) => line.split(/,(?=\s*[^;=,\s]+=)/))
+							.map((c) => c.trim().split(';')[0]?.trim() || '')
+							.filter(Boolean)
 					: []
 
 				return ok({

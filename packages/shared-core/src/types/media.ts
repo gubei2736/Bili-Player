@@ -46,6 +46,7 @@ export interface BilibiliTrack extends BaseTrack {
 		pageIndex?: number // 当前是第几 P (从 1 开始)
 		pagePart?: string // 当前分 P 的副标题 (e.g. "01. 晴天")
 		pages?: BilibiliVideoPart[] // 所有分 P 列表
+		externalSourceKey?: string // 来自外部歌单绑定的原始曲目键 (e.g. "netease:186016" | "qqmusic:0039MnYb0qxYhV")
 		// 运行时产生的数据，在获取流后才会存在
 		bilibiliStreamUrl?: {
 			url: string

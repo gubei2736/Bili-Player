@@ -6,6 +6,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+fn default_follow_redirects() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct NativeHttpRequest {
     pub url: String,
@@ -13,6 +17,8 @@ pub struct NativeHttpRequest {
     pub headers: Option<HashMap<String, String>>,
     pub body: Option<String>,
     pub request_id: Option<String>,
+    #[serde(default = "default_follow_redirects")]
+    pub follow_redirects: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -310,7 +316,7 @@ async fn execute_request_on_client(
             }
         }
 
-        if status.is_redirection() && redirect_count < 5 {
+        if request.follow_redirects && status.is_redirection() && redirect_count < 5 {
             if let Some(loc) = response.headers().get(reqwest::header::LOCATION) {
                 if let Ok(loc_str) = loc.to_str() {
                     current_url = if loc_str.starts_with("http://") || loc_str.starts_with("https://")

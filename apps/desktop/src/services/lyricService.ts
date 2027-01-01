@@ -760,6 +760,86 @@ export class LyricService {
 		return null
 	}
 
+	private async tryFetchByExternalSourceKey(
+		sourceKey: string,
+		track: Track,
+		trackKey: string,
+		options?: { showTranslation?: boolean; showRomaji?: boolean },
+	): Promise<UnifiedLyricResult | null> {
+		const sepIdx = sourceKey.indexOf(':')
+		if (sepIdx <= 0) return null
+		const platform = sourceKey.slice(0, sepIdx)
+		const remoteId = sourceKey.slice(sepIdx + 1).trim()
+		if (!remoteId) return null
+
+		try {
+			if (platform === 'netease') {
+				const numId = Number(remoteId)
+				if (!Number.isFinite(numId) || numId <= 0) return null
+				const lyricRes = await neteaseApi.getLyrics(numId)
+				if (lyricRes.isOk()) {
+					const parsedData = neteaseApi.parseLyrics(lyricRes.value)
+					if (parsedData.lrc) {
+						this.rawCache.set(trackKey, {
+							lrc: parsedData.lrc,
+							tlyric: parsedData.tlyric,
+							romalrc: parsedData.romalrc,
+							source: 'netease',
+							title: track.title,
+							artist: track.artist?.name || '',
+						})
+						const splText = mergeLyricsToSpl(
+							parsedData.lrc,
+							parsedData.tlyric,
+							parsedData.romalrc,
+							options,
+						)
+						return {
+							trackKey,
+							splContent: splText,
+							source: 'netease',
+							title: track.title,
+							artist: track.artist?.name || '',
+							offsetMs: getStoredLyricOffset(trackKey),
+						}
+					}
+				}
+			} else if (platform === 'qqmusic') {
+				const lyricRes = await qqMusicApi.getLyrics(remoteId)
+				if (lyricRes.isOk()) {
+					const parsedData = qqMusicApi.parseLyrics(lyricRes.value)
+					if (parsedData.lrc) {
+						this.rawCache.set(trackKey, {
+							lrc: parsedData.lrc,
+							tlyric: parsedData.tlyric,
+							romalrc: parsedData.romalrc,
+							source: 'qqmusic',
+							title: track.title,
+							artist: track.artist?.name || '',
+						})
+						const splText = mergeLyricsToSpl(
+							parsedData.lrc,
+							parsedData.tlyric,
+							parsedData.romalrc,
+							options,
+						)
+						return {
+							trackKey,
+							splContent: splText,
+							source: 'qqmusic',
+							title: track.title,
+							artist: track.artist?.name || '',
+							offsetMs: getStoredLyricOffset(trackKey),
+						}
+					}
+				}
+			}
+		} catch (err) {
+			console.warn('Direct external lyric fetch skipped:', err)
+		}
+		return null
+	}
+
 	// 1. Auto fetch & match lyrics from multi-sources (含内存缓存与并发请求去重)
 	async fetchLyricForTrack(
 		track: Track,
@@ -841,38 +921,55 @@ export class LyricService {
 		}
 
 		const fetchTask = (async (): Promise<UnifiedLyricResult | null> => {
-			let queryTitle = cleanTrackTitle(track.title) || track.title
-			let queryArtist =
-				track.artist?.name && track.artist.name !== '未知UP主' && track.artist.name !== '未知歌手'
-					? track.artist.name
-					: ''
-
-			if (track.source === 'bilibili') {
-				const bili = track as BilibiliTrack
-				if (bili.bilibiliMetadata?.isMultiPage && bili.bilibiliMetadata?.pagePart) {
-					queryTitle = cleanTrackTitle(bili.bilibiliMetadata.pagePart) || bili.bilibiliMetadata.pagePart
-				}
-				if (bili.bilibiliMetadata?.mainTrackTitle) {
-					const mainClean = cleanTrackTitle(bili.bilibiliMetadata.mainTrackTitle)
-					const possibleArtist = mainClean.split(/[\s·-]+/)[0]
-					if (possibleArtist && !queryTitle.includes(possibleArtist) && possibleArtist.length >= 2) {
-						queryArtist = possibleArtist
-					}
-				}
-			}
-
-			const searchKeyword = `${queryTitle} ${queryArtist}`.trim()
 			let result: UnifiedLyricResult | null = null
 
-			if (preferredSource === 'netease') {
-				result = await this.tryFetchNetease(searchKeyword, trackKey, options)
-				if (!result) {
-					result = await this.tryFetchQQMusic(searchKeyword, trackKey, track.duration, options)
+			// 外部歌单绑定曲目优先通过原平台歌曲 ID 直取精准歌词
+			const externalSourceKey =
+				track.source === 'bilibili'
+					? (track as BilibiliTrack).bilibiliMetadata?.externalSourceKey
+					: undefined
+			if (externalSourceKey) {
+				result = await this.tryFetchByExternalSourceKey(
+					externalSourceKey,
+					track,
+					trackKey,
+					options,
+				)
+			}
+
+			if (!result) {
+				let queryTitle = cleanTrackTitle(track.title) || track.title
+				let queryArtist =
+					track.artist?.name && track.artist.name !== '未知UP主' && track.artist.name !== '未知歌手'
+						? track.artist.name
+						: ''
+
+				if (track.source === 'bilibili') {
+					const bili = track as BilibiliTrack
+					if (bili.bilibiliMetadata?.isMultiPage && bili.bilibiliMetadata?.pagePart) {
+						queryTitle = cleanTrackTitle(bili.bilibiliMetadata.pagePart) || bili.bilibiliMetadata.pagePart
+					}
+					if (bili.bilibiliMetadata?.mainTrackTitle) {
+						const mainClean = cleanTrackTitle(bili.bilibiliMetadata.mainTrackTitle)
+						const possibleArtist = mainClean.split(/[\s·-]+/)[0]
+						if (possibleArtist && !queryTitle.includes(possibleArtist) && possibleArtist.length >= 2) {
+							queryArtist = possibleArtist
+						}
+					}
 				}
-			} else {
-				result = await this.tryFetchQQMusic(searchKeyword, trackKey, track.duration, options)
-				if (!result) {
+
+				const searchKeyword = `${queryTitle} ${queryArtist}`.trim()
+
+				if (preferredSource === 'netease') {
 					result = await this.tryFetchNetease(searchKeyword, trackKey, options)
+					if (!result) {
+						result = await this.tryFetchQQMusic(searchKeyword, trackKey, track.duration, options)
+					}
+				} else {
+					result = await this.tryFetchQQMusic(searchKeyword, trackKey, track.duration, options)
+					if (!result) {
+						result = await this.tryFetchNetease(searchKeyword, trackKey, options)
+					}
 				}
 			}
 

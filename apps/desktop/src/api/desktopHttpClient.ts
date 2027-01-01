@@ -74,6 +74,7 @@ export class DesktopTauriHttpClient implements IHttpClient {
 						headers: options.headers || {},
 						body: bodyStr,
 						request_id: requestId,
+						follow_redirects: options.followRedirects ?? true,
 					},
 				})
 					.then((res) => {
