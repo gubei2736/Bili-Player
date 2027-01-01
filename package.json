@@ -9,7 +9,7 @@
 		"format": "oxfmt --write .",
 		"lint": "oxlint -c .oxlintrc.json apps/desktop/src packages/shared-core/src packages/splash/src",
 		"typecheck": "pnpm --filter @bbplayer/shared-core typecheck && pnpm --filter desktop typecheck",
-		"test": "pnpm --filter @bbplayer/splash test && pnpm --filter @bbplayer/shared-core test",
+		"test": "pnpm --filter @bbplayer/splash test && pnpm --filter @bbplayer/shared-core test && pnpm --filter desktop test",
 		"build:desktop": "pnpm --filter desktop tauri build --no-bundle"
 	},
 	"devDependencies": {

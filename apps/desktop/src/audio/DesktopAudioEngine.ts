@@ -6,6 +6,10 @@ import {
 	type EqualizerSettings,
 } from './equalizerSettings'
 import { SpatialSurroundProcessor } from './SpatialSurroundProcessor'
+import {
+	EuphonicProcessor,
+	computeDynamicLoudnessGainsDb,
+} from './EuphonicProcessor'
 
 export interface AudioEngineContract {
 	loadAndPlay(
@@ -72,10 +76,8 @@ export class DesktopAudioEngine implements AudioEngineContract {
 	// 10 段参数化 EQ 滤波器
 	private eqFilterNodes: BiquadFilterNode[] = []
 
-	// 人声增强滤镜节点 (Mid 提升 + Low 削弱防浑浊 + High 泛音)
-	private vocalFilterMid: BiquadFilterNode | null = null
-	private vocalFilterLow: BiquadFilterNode | null = null
-	private vocalFilterHigh: BiquadFilterNode | null = null
+	// 心理声学听感塑形处理器 (虚拟重低音 + 胆机偶次谐波 + M/S 中置人声润泽除齿音 + 真卷积混响)
+	private euphonicProcessor: EuphonicProcessor | null = null
 
 	// 全景环绕音效处理器 (HRTF / DTS / HeSuVi / 电脑音箱立体声拉宽与微交叉延迟)
 	private spatialSurroundProcessor: SpatialSurroundProcessor | null = null
@@ -83,6 +85,12 @@ export class DesktopAudioEngine implements AudioEngineContract {
 	// EBU R128 响度增益节点与防削波限制器
 	private gainNode: GainNode | null = null
 	private compressorNode: DynamicsCompressorNode | null = null
+
+	// 夜间小音量动态等响度补偿滤波器 (Fletcher-Munson ISO 226) 与末端主音量总控
+	private loudnessLowShelf: BiquadFilterNode | null = null
+	private loudnessHighShelf: BiquadFilterNode | null = null
+	private masterVolumeNode: GainNode | null = null
+	private dynamicLoudnessEnabled = false
 	private analyserNode: AnalyserNode | null = null
 
 	private currentTrack: Track | null = null
@@ -180,8 +188,12 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		this.audioCtx = new AudioCtxClass()
 
 		// 1. 初始化双 Audio 槽位的 MediaElementSourceNode 与独立的 FadeGainNode
+		// Web Audio 挂载后将 HTMLAudioElement.volume 固定为 1.0 满幅进入 DSP 链路，
+		// 确保非线性谐波染色、虚拟低音与压缩器始终处于恒定工作甜点，实际输出音量移至末端 masterVolumeNode
 		for (let i = 0; i < 2; i++) {
 			const slot = this.slots[i]
+			slot.audio.volume = 1.0
+			slot.audio.muted = this.currentMuted
 			if (!slot.sourceNode) {
 				slot.sourceNode = this.audioCtx.createMediaElementSource(slot.audio)
 				slot.fadeGainNode = this.audioCtx.createGain()
@@ -266,33 +278,16 @@ export class DesktopAudioEngine implements AudioEngineContract {
 			return filter
 		})
 
-		// 5. 构建人声增强专职滤镜 (Mid Peak 突出 + Low Shelf 去浑浊 + High Shelf 空气感)
-		this.vocalFilterMid = this.audioCtx.createBiquadFilter()
-		this.vocalFilterMid.type = 'peaking'
-		this.vocalFilterMid.frequency.setValueAtTime(2200, this.audioCtx.currentTime)
-		this.vocalFilterMid.Q.setValueAtTime(1.2, this.audioCtx.currentTime)
-		this.vocalFilterMid.gain.setValueAtTime(0, this.audioCtx.currentTime)
-
-		this.vocalFilterLow = this.audioCtx.createBiquadFilter()
-		this.vocalFilterLow.type = 'lowshelf'
-		this.vocalFilterLow.frequency.setValueAtTime(160, this.audioCtx.currentTime)
-		this.vocalFilterLow.gain.setValueAtTime(0, this.audioCtx.currentTime)
-
-		this.vocalFilterHigh = this.audioCtx.createBiquadFilter()
-		this.vocalFilterHigh.type = 'highshelf'
-		this.vocalFilterHigh.frequency.setValueAtTime(6500, this.audioCtx.currentTime)
-		this.vocalFilterHigh.gain.setValueAtTime(0, this.audioCtx.currentTime)
-
-		// 6. 串联 EQ 与人声增强滤镜
+		// 5. 串联 10 段 EQ -> 心理声学听感塑形处理器 (EuphonicProcessor) -> 全景环绕处理器
 		let lastNode: AudioNode = this.crossfeedOutputNode
 		for (const filter of this.eqFilterNodes) {
 			lastNode.connect(filter)
 			lastNode = filter
 		}
-		lastNode.connect(this.vocalFilterMid)
-		this.vocalFilterMid.connect(this.vocalFilterLow)
-		this.vocalFilterLow.connect(this.vocalFilterHigh)
-		lastNode = this.vocalFilterHigh
+
+		this.euphonicProcessor = new EuphonicProcessor(this.audioCtx)
+		lastNode.connect(this.euphonicProcessor.inputNode)
+		lastNode = this.euphonicProcessor.outputNode
 
 		// 6.1 接入全景环绕音效处理器 (HRTF / DTS / HeSuVi / 电脑音箱立体声拉宽与微交叉延迟)
 		this.spatialSurroundProcessor = new SpatialSurroundProcessor(this.audioCtx)
@@ -312,28 +307,57 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		this.compressorNode.release.setValueAtTime(0.20, this.audioCtx.currentTime)
 		this.gainNode.connect(this.compressorNode)
 
-		// 9. AnalyserNode (FFT 频谱分析与实时 RMS 响度感知)
+		// 8.5 夜间动态等响度补偿滤波器 (随主音量降低自动渐进补偿 65Hz 低频与 11.5kHz 空气泛音)
+		this.loudnessLowShelf = this.audioCtx.createBiquadFilter()
+		this.loudnessLowShelf.type = 'lowshelf'
+		this.loudnessLowShelf.frequency.setValueAtTime(65, this.audioCtx.currentTime)
+		this.loudnessLowShelf.gain.setValueAtTime(0, this.audioCtx.currentTime)
+
+		this.loudnessHighShelf = this.audioCtx.createBiquadFilter()
+		this.loudnessHighShelf.type = 'highshelf'
+		this.loudnessHighShelf.frequency.setValueAtTime(11500, this.audioCtx.currentTime)
+		this.loudnessHighShelf.gain.setValueAtTime(0, this.audioCtx.currentTime)
+
+		this.compressorNode.connect(this.loudnessLowShelf)
+		this.loudnessLowShelf.connect(this.loudnessHighShelf)
+
+		// 9. AnalyserNode (置于末端主音量衰减前，使小音量下频谱可视化依然饱满跳动)
 		this.analyserNode = this.audioCtx.createAnalyser()
 		this.analyserNode.fftSize = 256
 		this.analyserNode.smoothingTimeConstant = 0.8
-		this.compressorNode.connect(this.analyserNode)
+		this.loudnessHighShelf.connect(this.analyserNode)
 
-		// 10. 输出到最终系统声卡
-		this.analyserNode.connect(this.audioCtx.destination)
+		// 10. 末端主音量控制节点 -> 输出到最终系统声卡
+		this.masterVolumeNode = this.audioCtx.createGain()
+		const initialVol = this.currentMuted
+			? 0
+			: Math.max(0, Math.min(1, this.currentVolume * this.sleepFadeFactor))
+		this.masterVolumeNode.gain.setValueAtTime(initialVol, this.audioCtx.currentTime)
+		this.analyserNode.connect(this.masterVolumeNode)
+		this.masterVolumeNode.connect(this.audioCtx.destination)
 
-		// 11. 立即载入并应用保存的 EQ 与人声增强配置
+		// 11. 立即载入并应用保存的 EQ、心理声学染色与动态等响度配置
 		this.updateEqualizer()
 	}
 
 	public updateEqualizer(settings?: EqualizerSettings): void {
 		const s = settings || getEqualizerSettings()
+		this.dynamicLoudnessEnabled = Boolean(s.dynamicLoudnessEnabled)
 		if (!this.audioCtx) return
 
 		const now = this.audioCtx.currentTime
 
 		// 1. Crossfeed 旁通与启用平滑切换
+		// 防叠加保护：当后端耳机空间环绕开启时，自动旁通前置重复的 Crossfeed，杜绝双重交叉延迟导致高频发闷
+		const isHeadphoneSpatialActive = Boolean(
+			s.spatialSurroundEnabled &&
+				(s.spatialDeviceType || 'headphone') === 'headphone',
+		)
+		const effectiveCrossfeed = Boolean(
+			s.crossfeedEnabled && !isHeadphoneSpatialActive,
+		)
 		if (this.crossfeedDryNode && this.crossfeedWetNode) {
-			if (s.crossfeedEnabled) {
+			if (effectiveCrossfeed) {
 				this.crossfeedDryNode.gain.setTargetAtTime(0.0, now, 0.03)
 				this.crossfeedWetNode.gain.setTargetAtTime(1.0, now, 0.03)
 			} else {
@@ -350,30 +374,45 @@ export class DesktopAudioEngine implements AudioEngineContract {
 			})
 		}
 
-		// 3. 人声增强滤镜
-		if (this.vocalFilterMid && this.vocalFilterLow && this.vocalFilterHigh) {
-			const vocalActive = s.vocalEnhancerEnabled
-			const intensity = s.vocalEnhancerIntensity || 3.5
-			this.vocalFilterMid.gain.setTargetAtTime(
-				vocalActive ? intensity : 0,
-				now,
-				0.03,
-			)
-			this.vocalFilterLow.gain.setTargetAtTime(
-				vocalActive ? -2.5 : 0,
-				now,
-				0.03,
-			)
-			this.vocalFilterHigh.gain.setTargetAtTime(
-				vocalActive ? 2.0 : 0,
-				now,
-				0.03,
-			)
+		// 3. 心理声学听感塑形 (虚拟重低音 / 胆机偶次谐波 / M/S 人声润泽除齿音 / 真卷积混响)
+		if (this.euphonicProcessor) {
+			this.euphonicProcessor.updateSettings(s)
 		}
 
 		// 4. 全景环绕音效 (HRTF / DTS / HeSuVi / 电脑音箱立体声拉宽与微交叉延迟)
 		if (this.spatialSurroundProcessor) {
 			this.spatialSurroundProcessor.updateSettings(s)
+		}
+
+		// 5. 同步更新夜间动态等响度补偿
+		this.syncMasterVolumeAndDynamicLoudness()
+	}
+
+	private syncMasterVolumeAndDynamicLoudness(): void {
+		if (!this.audioCtx) return
+		const now = this.audioCtx.currentTime
+		const effectiveVol = Math.max(
+			0,
+			Math.min(1, this.currentVolume * this.sleepFadeFactor),
+		)
+
+		if (this.masterVolumeNode) {
+			const targetGain = this.currentMuted ? 0 : effectiveVol
+			this.masterVolumeNode.gain.setTargetAtTime(targetGain, now, 0.015)
+		}
+
+		if (this.loudnessLowShelf && this.loudnessHighShelf) {
+			if (this.dynamicLoudnessEnabled) {
+				const { lowShelfDb, highShelfDb } = computeDynamicLoudnessGainsDb(
+					effectiveVol,
+					this.currentMuted,
+				)
+				this.loudnessLowShelf.gain.setTargetAtTime(lowShelfDb, now, 0.05)
+				this.loudnessHighShelf.gain.setTargetAtTime(highShelfDb, now, 0.05)
+			} else {
+				this.loudnessLowShelf.gain.setTargetAtTime(0, now, 0.04)
+				this.loudnessHighShelf.gain.setTargetAtTime(0, now, 0.04)
+			}
 		}
 	}
 
@@ -989,8 +1028,16 @@ export class DesktopAudioEngine implements AudioEngineContract {
 
 	private applyEffectiveVolumeToSlots(): void {
 		const effective = Math.max(0, Math.min(1, this.currentVolume * this.sleepFadeFactor))
-		for (const slot of this.slots) {
-			slot.audio.volume = effective
+		if (this.audioCtx && this.masterVolumeNode) {
+			// Web Audio 激活时保持源槽位 1.0 满幅输出，统一由末端 masterVolumeNode 平滑控制并实时联动等响度补偿
+			for (const slot of this.slots) {
+				slot.audio.volume = 1.0
+			}
+			this.syncMasterVolumeAndDynamicLoudness()
+		} else {
+			for (const slot of this.slots) {
+				slot.audio.volume = effective
+			}
 		}
 	}
 
@@ -1036,6 +1083,7 @@ export class DesktopAudioEngine implements AudioEngineContract {
 		for (const slot of this.slots) {
 			slot.audio.muted = muted
 		}
+		this.syncMasterVolumeAndDynamicLoudness()
 		this.emit({
 			type: 'volumechange',
 			currentTime: this.getCurrentTime(),

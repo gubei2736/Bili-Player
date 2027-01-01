@@ -3,6 +3,7 @@ import type {
 	SpatialDeviceType,
 	SpatialHeadphoneMode,
 } from './equalizerSettings'
+import { getOrCreateImpulseBuffer } from './ImpulseResponseGenerator'
 
 /**
  * 专业全景环绕音效处理器 (Spatial Surround DSP Processor v2.5)
@@ -71,18 +72,13 @@ export class SpatialSurroundProcessor {
 	private hrtfCrossDelayRtoL: DelayNode
 	private hrtfCrossGainRtoL: GainNode
 
-	// ---------- 1.2 DTS Headphone:X 影院大声场引擎 ----------
+	// ---------- 1.2 DTS Headphone:X 影院大声场引擎 (真脉冲卷积漫射 + 双耳声影) ----------
 	private dtsSplitter: ChannelSplitterNode
 	private dtsMerger: ChannelMergerNode
-	private dtsDelayL1: DelayNode
-	private dtsDelayL2: DelayNode
-	private dtsDampingFilterL: BiquadFilterNode
-	private dtsEarlyGainL: GainNode
-
-	private dtsDelayR1: DelayNode
-	private dtsDelayR2: DelayNode
-	private dtsDampingFilterR: BiquadFilterNode
-	private dtsEarlyGainR: GainNode
+	private dtsReverbHighpass: BiquadFilterNode
+	private dtsConvolver: ConvolverNode
+	private dtsDampingFilter: BiquadFilterNode
+	private dtsReverbWetGain: GainNode
 
 	private dtsCrossDelayLtoR: DelayNode
 	private dtsCrossDelayRtoL: DelayNode
@@ -93,7 +89,7 @@ export class SpatialSurroundProcessor {
 	private dtsSubBassShelf: BiquadFilterNode
 	private dtsAirHighShelf: BiquadFilterNode
 
-	// ---------- 1.3 HeSuVi 7.1 虚拟多声道矩阵解算引擎 ----------
+	// ---------- 1.3 HeSuVi 7.1 虚拟多声道差分矩阵解算引擎 ----------
 	private hesuviSplitter: ChannelSplitterNode
 	private hesuviMerger: ChannelMergerNode
 
@@ -102,19 +98,23 @@ export class SpatialSurroundProcessor {
 	private hesuviCenterFilter: BiquadFilterNode
 	private hesuviCenterSum: GainNode
 
-	private hesuviSideL: GainNode
-	private hesuviSideR: GainNode
+	private hesuviSideSumL: GainNode
+	private hesuviSideSumR: GainNode
 	private hesuviSideFilterL: BiquadFilterNode
 	private hesuviSideFilterR: BiquadFilterNode
+	private hesuviSideAllpassL: BiquadFilterNode
+	private hesuviSideAllpassR: BiquadFilterNode
 	private hesuviSideDelayL: DelayNode
 	private hesuviSideDelayR: DelayNode
 	private hesuviSideGainL: GainNode
 	private hesuviSideGainR: GainNode
 
-	private hesuviRearL: GainNode
-	private hesuviRearR: GainNode
+	private hesuviRearSumL: GainNode
+	private hesuviRearSumR: GainNode
 	private hesuviRearShadowL: BiquadFilterNode
 	private hesuviRearShadowR: BiquadFilterNode
+	private hesuviRearAllpassL: BiquadFilterNode
+	private hesuviRearAllpassR: BiquadFilterNode
 	private hesuviRearDelayL: DelayNode
 	private hesuviRearDelayR: DelayNode
 	private hesuviRearGainL: GainNode
@@ -143,11 +143,10 @@ export class SpatialSurroundProcessor {
 	private eightDCrossGainLtoR: GainNode
 	private eightDCrossGainRtoL: GainNode
 
-	// 8D 空间微漫射环境混响
+	// 8D 空间漫射卷积微混响
 	private eightDReverbGain: GainNode
 	private eightDReverbFilter: BiquadFilterNode
-	private eightDReverbDelayL: DelayNode
-	private eightDReverbDelayR: DelayNode
+	private eightDReverbConvolver: ConvolverNode
 
 	// 8D 动力学时钟状态
 	private is8dActive = false
@@ -293,27 +292,27 @@ export class SpatialSurroundProcessor {
 
 		this.hrtfMerger.connect(this.wetGain)
 
-		// ==================== 1.2 构建 DTS 影院全景声网络 ====================
+		// ==================== 1.2 构建 DTS 影院全景声网络 (真立体声脉冲卷积取代裸延迟) ====================
 		this.dtsSplitter = this.audioCtx.createChannelSplitter(2)
 		this.dtsMerger = this.audioCtx.createChannelMerger(2)
 		this.dtsSubGain.connect(this.dtsSplitter)
 
 		this.dtsCrossShadowLtoR = this.audioCtx.createBiquadFilter()
 		this.dtsCrossShadowLtoR.type = 'lowpass'
-		this.dtsCrossShadowLtoR.frequency.setValueAtTime(2000, now)
+		this.dtsCrossShadowLtoR.frequency.setValueAtTime(1900, now)
 
 		this.dtsCrossDelayLtoR = this.audioCtx.createDelay(0.01)
-		this.dtsCrossDelayLtoR.delayTime.setValueAtTime(0.00062, now)
+		this.dtsCrossDelayLtoR.delayTime.setValueAtTime(0.00056, now)
 
 		this.dtsCrossShadowRtoL = this.audioCtx.createBiquadFilter()
 		this.dtsCrossShadowRtoL.type = 'lowpass'
-		this.dtsCrossShadowRtoL.frequency.setValueAtTime(2000, now)
+		this.dtsCrossShadowRtoL.frequency.setValueAtTime(1900, now)
 
 		this.dtsCrossDelayRtoL = this.audioCtx.createDelay(0.01)
-		this.dtsCrossDelayRtoL.delayTime.setValueAtTime(0.00062, now)
+		this.dtsCrossDelayRtoL.delayTime.setValueAtTime(0.00056, now)
 
 		this.dtsCrossGain = this.audioCtx.createGain()
-		this.dtsCrossGain.gain.setValueAtTime(0.38, now)
+		this.dtsCrossGain.gain.setValueAtTime(0.32, now)
 
 		this.dtsSplitter.connect(this.dtsMerger, 0, 0)
 		this.dtsSplitter.connect(this.dtsMerger, 1, 1)
@@ -328,63 +327,52 @@ export class SpatialSurroundProcessor {
 		this.dtsCrossDelayRtoL.connect(this.dtsCrossGain)
 		this.dtsCrossGain.connect(this.dtsMerger, 0, 0)
 
-		this.dtsDelayL1 = this.audioCtx.createDelay(0.1)
-		this.dtsDelayL1.delayTime.setValueAtTime(0.019, now)
-		this.dtsDelayL2 = this.audioCtx.createDelay(0.1)
-		this.dtsDelayL2.delayTime.setValueAtTime(0.036, now)
+		// 影院立体声卷积空间漫射支路（滤除 170Hz 以下低频混响，消除塑料桶梳状滤波）
+		this.dtsReverbHighpass = this.audioCtx.createBiquadFilter()
+		this.dtsReverbHighpass.type = 'highpass'
+		this.dtsReverbHighpass.frequency.setValueAtTime(170, now)
+		this.dtsReverbHighpass.Q.setValueAtTime(0.707, now)
 
-		this.dtsDampingFilterL = this.audioCtx.createBiquadFilter()
-		this.dtsDampingFilterL.type = 'lowpass'
-		this.dtsDampingFilterL.frequency.setValueAtTime(3600, now)
+		this.dtsConvolver = this.audioCtx.createConvolver()
+		this.dtsConvolver.normalize = false
+		this.dtsConvolver.buffer = getOrCreateImpulseBuffer(this.audioCtx, 'livehouse')
 
-		this.dtsEarlyGainL = this.audioCtx.createGain()
-		this.dtsEarlyGainL.gain.setValueAtTime(0.32, now)
+		this.dtsDampingFilter = this.audioCtx.createBiquadFilter()
+		this.dtsDampingFilter.type = 'lowpass'
+		this.dtsDampingFilter.frequency.setValueAtTime(6200, now)
 
-		this.dtsSplitter.connect(this.dtsDelayL1, 0)
-		this.dtsDelayL1.connect(this.dtsDelayL2)
-		this.dtsDelayL1.connect(this.dtsDampingFilterL)
-		this.dtsDelayL2.connect(this.dtsDampingFilterL)
-		this.dtsDampingFilterL.connect(this.dtsEarlyGainL)
-		this.dtsEarlyGainL.connect(this.dtsMerger, 0, 0)
+		this.dtsReverbWetGain = this.audioCtx.createGain()
+		this.dtsReverbWetGain.gain.setValueAtTime(0.38, now)
 
-		this.dtsDelayR1 = this.audioCtx.createDelay(0.1)
-		this.dtsDelayR1.delayTime.setValueAtTime(0.027, now)
-		this.dtsDelayR2 = this.audioCtx.createDelay(0.1)
-		this.dtsDelayR2.delayTime.setValueAtTime(0.044, now)
+		this.dtsSubGain.connect(this.dtsReverbHighpass)
+		this.dtsReverbHighpass.connect(this.dtsConvolver)
+		this.dtsConvolver.connect(this.dtsDampingFilter)
+		this.dtsDampingFilter.connect(this.dtsReverbWetGain)
 
-		this.dtsDampingFilterR = this.audioCtx.createBiquadFilter()
-		this.dtsDampingFilterR.type = 'lowpass'
-		this.dtsDampingFilterR.frequency.setValueAtTime(3600, now)
-
-		this.dtsEarlyGainR = this.audioCtx.createGain()
-		this.dtsEarlyGainR.gain.setValueAtTime(0.32, now)
-
-		this.dtsSplitter.connect(this.dtsDelayR1, 1)
-		this.dtsDelayR1.connect(this.dtsDelayR2)
-		this.dtsDelayR1.connect(this.dtsDampingFilterR)
-		this.dtsDelayR2.connect(this.dtsDampingFilterR)
-		this.dtsDampingFilterR.connect(this.dtsEarlyGainR)
-		this.dtsEarlyGainR.connect(this.dtsMerger, 0, 1)
+		const dtsPostMix = this.audioCtx.createGain()
+		this.dtsMerger.connect(dtsPostMix)
+		this.dtsReverbWetGain.connect(dtsPostMix)
 
 		this.dtsSubBassShelf = this.audioCtx.createBiquadFilter()
 		this.dtsSubBassShelf.type = 'lowshelf'
 		this.dtsSubBassShelf.frequency.setValueAtTime(65, now)
-		this.dtsSubBassShelf.gain.setValueAtTime(3.5, now)
+		this.dtsSubBassShelf.gain.setValueAtTime(3.0, now)
 
 		this.dtsAirHighShelf = this.audioCtx.createBiquadFilter()
 		this.dtsAirHighShelf.type = 'highshelf'
-		this.dtsAirHighShelf.frequency.setValueAtTime(10000, now)
+		this.dtsAirHighShelf.frequency.setValueAtTime(10500, now)
 		this.dtsAirHighShelf.gain.setValueAtTime(2.0, now)
 
-		this.dtsMerger.connect(this.dtsSubBassShelf)
+		dtsPostMix.connect(this.dtsSubBassShelf)
 		this.dtsSubBassShelf.connect(this.dtsAirHighShelf)
 		this.dtsAirHighShelf.connect(this.wetGain)
 
-		// ==================== 1.3 构建 HeSuVi 7.1 虚拟声场多声道解算网络 ====================
+		// ==================== 1.3 构建 HeSuVi 7.1 虚拟声场真差分多声道解算网络 ====================
 		this.hesuviSplitter = this.audioCtx.createChannelSplitter(2)
 		this.hesuviMerger = this.audioCtx.createChannelMerger(2)
 		this.hesuviSubGain.connect(this.hesuviSplitter)
 
+		// Center (0° 中置)：凝聚中央人声主唱 (L + R) * 0.5
 		this.hesuviCenterL = this.audioCtx.createGain()
 		this.hesuviCenterR = this.audioCtx.createGain()
 		this.hesuviCenterSum = this.audioCtx.createGain()
@@ -393,9 +381,10 @@ export class SpatialSurroundProcessor {
 		this.hesuviCenterL.gain.setValueAtTime(0.5, now)
 		this.hesuviCenterR.gain.setValueAtTime(0.5, now)
 		this.hesuviCenterFilter.type = 'peaking'
-		this.hesuviCenterFilter.frequency.setValueAtTime(2500, now)
-		this.hesuviCenterFilter.gain.setValueAtTime(1.5, now)
-		this.hesuviCenterSum.gain.setValueAtTime(0.65, now)
+		this.hesuviCenterFilter.frequency.setValueAtTime(1750, now)
+		this.hesuviCenterFilter.Q.setValueAtTime(1.1, now)
+		this.hesuviCenterFilter.gain.setValueAtTime(1.2, now)
+		this.hesuviCenterSum.gain.setValueAtTime(0.45, now)
 
 		this.hesuviSplitter.connect(this.hesuviCenterL, 0)
 		this.hesuviSplitter.connect(this.hesuviCenterR, 1)
@@ -406,20 +395,43 @@ export class SpatialSurroundProcessor {
 		this.hesuviCenterSum.connect(this.hesuviMerger, 0, 0)
 		this.hesuviCenterSum.connect(this.hesuviMerger, 0, 1)
 
+		// Front (±30° 前置立体声主干)
 		const hesuviFrontGainL = this.audioCtx.createGain()
 		const hesuviFrontGainR = this.audioCtx.createGain()
-		hesuviFrontGainL.gain.setValueAtTime(0.7, now)
-		hesuviFrontGainR.gain.setValueAtTime(0.7, now)
+		hesuviFrontGainL.gain.setValueAtTime(0.72, now)
+		hesuviFrontGainR.gain.setValueAtTime(0.72, now)
 
 		this.hesuviSplitter.connect(hesuviFrontGainL, 0)
 		this.hesuviSplitter.connect(hesuviFrontGainR, 1)
 		hesuviFrontGainL.connect(this.hesuviMerger, 0, 0)
 		hesuviFrontGainR.connect(this.hesuviMerger, 0, 1)
 
-		this.hesuviSideL = this.audioCtx.createGain()
-		this.hesuviSideR = this.audioCtx.createGain()
+		// Side (±90° 侧环绕)：提取侧向差分信号 (L - 0.75*R) 与 (R - 0.75*L)，剥离中央主唱防人声重影！
+		this.hesuviSideSumL = this.audioCtx.createGain()
+		this.hesuviSideSumR = this.audioCtx.createGain()
+		const sidePosL = this.audioCtx.createGain()
+		const sideNegR = this.audioCtx.createGain()
+		const sidePosR = this.audioCtx.createGain()
+		const sideNegL = this.audioCtx.createGain()
+		sidePosL.gain.setValueAtTime(0.65, now)
+		sideNegR.gain.setValueAtTime(-0.48, now)
+		sidePosR.gain.setValueAtTime(0.65, now)
+		sideNegL.gain.setValueAtTime(-0.48, now)
+
+		this.hesuviSplitter.connect(sidePosL, 0)
+		this.hesuviSplitter.connect(sideNegR, 1)
+		sidePosL.connect(this.hesuviSideSumL)
+		sideNegR.connect(this.hesuviSideSumL)
+
+		this.hesuviSplitter.connect(sidePosR, 1)
+		this.hesuviSplitter.connect(sideNegL, 0)
+		sidePosR.connect(this.hesuviSideSumR)
+		sideNegL.connect(this.hesuviSideSumR)
+
 		this.hesuviSideFilterL = this.audioCtx.createBiquadFilter()
 		this.hesuviSideFilterR = this.audioCtx.createBiquadFilter()
+		this.hesuviSideAllpassL = this.audioCtx.createBiquadFilter()
+		this.hesuviSideAllpassR = this.audioCtx.createBiquadFilter()
 		this.hesuviSideDelayL = this.audioCtx.createDelay(0.05)
 		this.hesuviSideDelayR = this.audioCtx.createDelay(0.05)
 		this.hesuviSideGainL = this.audioCtx.createGain()
@@ -427,61 +439,91 @@ export class SpatialSurroundProcessor {
 
 		this.hesuviSideFilterL.type = 'peaking'
 		this.hesuviSideFilterL.frequency.setValueAtTime(7200, now)
-		this.hesuviSideFilterL.Q.setValueAtTime(3.0, now)
-		this.hesuviSideFilterL.gain.setValueAtTime(-7.5, now)
+		this.hesuviSideFilterL.Q.setValueAtTime(2.8, now)
+		this.hesuviSideFilterL.gain.setValueAtTime(-6.5, now)
 
 		this.hesuviSideFilterR.type = 'peaking'
 		this.hesuviSideFilterR.frequency.setValueAtTime(7200, now)
-		this.hesuviSideFilterR.Q.setValueAtTime(3.0, now)
-		this.hesuviSideFilterR.gain.setValueAtTime(-7.5, now)
+		this.hesuviSideFilterR.Q.setValueAtTime(2.8, now)
+		this.hesuviSideFilterR.gain.setValueAtTime(-6.5, now)
 
-		this.hesuviSideDelayL.delayTime.setValueAtTime(0.009, now)
-		this.hesuviSideDelayR.delayTime.setValueAtTime(0.009, now)
-		this.hesuviSideGainL.gain.setValueAtTime(0.65, now)
-		this.hesuviSideGainR.gain.setValueAtTime(0.65, now)
+		this.hesuviSideAllpassL.type = 'allpass'
+		this.hesuviSideAllpassL.frequency.setValueAtTime(920, now)
+		this.hesuviSideAllpassR.type = 'allpass'
+		this.hesuviSideAllpassR.frequency.setValueAtTime(1140, now)
 
-		this.hesuviSplitter.connect(this.hesuviSideL, 0)
-		this.hesuviSplitter.connect(this.hesuviSideR, 1)
+		this.hesuviSideDelayL.delayTime.setValueAtTime(0.011, now)
+		this.hesuviSideDelayR.delayTime.setValueAtTime(0.013, now)
+		this.hesuviSideGainL.gain.setValueAtTime(0.58, now)
+		this.hesuviSideGainR.gain.setValueAtTime(0.58, now)
 
-		this.hesuviSideL.connect(this.hesuviSideFilterL)
-		this.hesuviSideFilterL.connect(this.hesuviSideDelayL)
+		this.hesuviSideSumL.connect(this.hesuviSideFilterL)
+		this.hesuviSideFilterL.connect(this.hesuviSideAllpassL)
+		this.hesuviSideAllpassL.connect(this.hesuviSideDelayL)
 		this.hesuviSideDelayL.connect(this.hesuviSideGainL)
 		this.hesuviSideGainL.connect(this.hesuviMerger, 0, 0)
 
-		this.hesuviSideR.connect(this.hesuviSideFilterR)
-		this.hesuviSideFilterR.connect(this.hesuviSideDelayR)
+		this.hesuviSideSumR.connect(this.hesuviSideFilterR)
+		this.hesuviSideFilterR.connect(this.hesuviSideAllpassR)
+		this.hesuviSideAllpassR.connect(this.hesuviSideDelayR)
 		this.hesuviSideDelayR.connect(this.hesuviSideGainR)
 		this.hesuviSideGainR.connect(this.hesuviMerger, 0, 1)
 
-		this.hesuviRearL = this.audioCtx.createGain()
-		this.hesuviRearR = this.audioCtx.createGain()
+		// Rear (±135° 后环绕)：提取纯侧后环境差分 0.5*(L - R) 与 0.5*(R - L) + 全通漫射 + 背侧头影低通
+		this.hesuviRearSumL = this.audioCtx.createGain()
+		this.hesuviRearSumR = this.audioCtx.createGain()
+		const rearPosL = this.audioCtx.createGain()
+		const rearNegR = this.audioCtx.createGain()
+		const rearPosR = this.audioCtx.createGain()
+		const rearNegL = this.audioCtx.createGain()
+		rearPosL.gain.setValueAtTime(0.5, now)
+		rearNegR.gain.setValueAtTime(-0.5, now)
+		rearPosR.gain.setValueAtTime(0.5, now)
+		rearNegL.gain.setValueAtTime(-0.5, now)
+
+		this.hesuviSplitter.connect(rearPosL, 0)
+		this.hesuviSplitter.connect(rearNegR, 1)
+		rearPosL.connect(this.hesuviRearSumL)
+		rearNegR.connect(this.hesuviRearSumL)
+
+		this.hesuviSplitter.connect(rearPosR, 1)
+		this.hesuviSplitter.connect(rearNegL, 0)
+		rearPosR.connect(this.hesuviRearSumR)
+		rearNegL.connect(this.hesuviRearSumR)
+
 		this.hesuviRearShadowL = this.audioCtx.createBiquadFilter()
 		this.hesuviRearShadowR = this.audioCtx.createBiquadFilter()
+		this.hesuviRearAllpassL = this.audioCtx.createBiquadFilter()
+		this.hesuviRearAllpassR = this.audioCtx.createBiquadFilter()
 		this.hesuviRearDelayL = this.audioCtx.createDelay(0.1)
 		this.hesuviRearDelayR = this.audioCtx.createDelay(0.1)
 		this.hesuviRearGainL = this.audioCtx.createGain()
 		this.hesuviRearGainR = this.audioCtx.createGain()
 
 		this.hesuviRearShadowL.type = 'lowpass'
-		this.hesuviRearShadowL.frequency.setValueAtTime(1300, now)
+		this.hesuviRearShadowL.frequency.setValueAtTime(1550, now)
 		this.hesuviRearShadowR.type = 'lowpass'
-		this.hesuviRearShadowR.frequency.setValueAtTime(1300, now)
+		this.hesuviRearShadowR.frequency.setValueAtTime(1550, now)
 
-		this.hesuviRearDelayL.delayTime.setValueAtTime(0.024, now)
-		this.hesuviRearDelayR.delayTime.setValueAtTime(0.031, now)
-		this.hesuviRearGainL.gain.setValueAtTime(0.55, now)
-		this.hesuviRearGainR.gain.setValueAtTime(0.55, now)
+		this.hesuviRearAllpassL.type = 'allpass'
+		this.hesuviRearAllpassL.frequency.setValueAtTime(640, now)
+		this.hesuviRearAllpassR.type = 'allpass'
+		this.hesuviRearAllpassR.frequency.setValueAtTime(790, now)
 
-		this.hesuviSplitter.connect(this.hesuviRearL, 0)
-		this.hesuviSplitter.connect(this.hesuviRearR, 1)
+		this.hesuviRearDelayL.delayTime.setValueAtTime(0.023, now)
+		this.hesuviRearDelayR.delayTime.setValueAtTime(0.029, now)
+		this.hesuviRearGainL.gain.setValueAtTime(0.46, now)
+		this.hesuviRearGainR.gain.setValueAtTime(0.46, now)
 
-		this.hesuviRearL.connect(this.hesuviRearShadowL)
-		this.hesuviRearShadowL.connect(this.hesuviRearDelayL)
+		this.hesuviRearSumL.connect(this.hesuviRearShadowL)
+		this.hesuviRearShadowL.connect(this.hesuviRearAllpassL)
+		this.hesuviRearAllpassL.connect(this.hesuviRearDelayL)
 		this.hesuviRearDelayL.connect(this.hesuviRearGainL)
 		this.hesuviRearGainL.connect(this.hesuviMerger, 0, 1)
 
-		this.hesuviRearR.connect(this.hesuviRearShadowR)
-		this.hesuviRearShadowR.connect(this.hesuviRearDelayR)
+		this.hesuviRearSumR.connect(this.hesuviRearShadowR)
+		this.hesuviRearShadowR.connect(this.hesuviRearAllpassR)
+		this.hesuviRearAllpassR.connect(this.hesuviRearDelayR)
 		this.hesuviRearDelayR.connect(this.hesuviRearGainR)
 		this.hesuviRearGainR.connect(this.hesuviMerger, 0, 0)
 
@@ -576,30 +618,27 @@ export class SpatialSurroundProcessor {
 		this.eightDCrossDelayR.connect(this.eightDCrossGainRtoL)
 		this.eightDCrossGainRtoL.connect(this.eightDMerger, 0, 0) // 右路交叉至左耳
 
-		// 4. 8D 漫射空间微混响 (营造环绕房间深度，极微弱自然包裹)
-		this.eightDReverbGain = this.audioCtx.createGain()
-		this.eightDReverbGain.gain.setValueAtTime(0.10, now)
-
+		// 4. 8D 漫射空间卷积微混响 (使用录音棚立体声脉冲响应取代双固定延迟，包裹自然无回声毛刺)
 		this.eightDReverbFilter = this.audioCtx.createBiquadFilter()
-		this.eightDReverbFilter.type = 'lowpass'
-		this.eightDReverbFilter.frequency.setValueAtTime(3200, now)
+		this.eightDReverbFilter.type = 'highpass'
+		this.eightDReverbFilter.frequency.setValueAtTime(190, now)
 
-		this.eightDReverbDelayL = this.audioCtx.createDelay(0.1)
-		this.eightDReverbDelayL.delayTime.setValueAtTime(0.024, now)
+		this.eightDReverbConvolver = this.audioCtx.createConvolver()
+		this.eightDReverbConvolver.normalize = false
+		this.eightDReverbConvolver.buffer = getOrCreateImpulseBuffer(this.audioCtx, 'studio')
 
-		this.eightDReverbDelayR = this.audioCtx.createDelay(0.1)
-		this.eightDReverbDelayR.delayTime.setValueAtTime(0.035, now)
+		this.eightDReverbGain = this.audioCtx.createGain()
+		this.eightDReverbGain.gain.setValueAtTime(0.18, now)
 
-		this.eightDSplitter.connect(this.eightDReverbDelayL, 0)
-		this.eightDSplitter.connect(this.eightDReverbDelayR, 1)
-		this.eightDReverbDelayL.connect(this.eightDReverbFilter)
-		this.eightDReverbDelayR.connect(this.eightDReverbFilter)
-		this.eightDReverbFilter.connect(this.eightDReverbGain)
+		this.eightDSubGain.connect(this.eightDReverbFilter)
+		this.eightDReverbFilter.connect(this.eightDReverbConvolver)
+		this.eightDReverbConvolver.connect(this.eightDReverbGain)
 
-		this.eightDReverbGain.connect(this.eightDMerger, 0, 0)
-		this.eightDReverbGain.connect(this.eightDMerger, 0, 1)
+		const eightDPostMix = this.audioCtx.createGain()
+		this.eightDMerger.connect(eightDPostMix)
+		this.eightDReverbGain.connect(eightDPostMix)
 
-		this.eightDMerger.connect(this.eightDMasterGain)
+		eightDPostMix.connect(this.eightDMasterGain)
 		this.eightDMasterGain.connect(this.wetGain)
 
 		// 初始化 8D 空间参数

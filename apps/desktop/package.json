@@ -7,6 +7,7 @@
 		"build": "vite build",
 		"preview": "vite preview",
 		"typecheck": "tsc --noEmit",
+		"test": "tsc -p tsconfig.test.json && node --test .test-dist/audio/__tests__/euphonicDsp.test.js",
 		"tauri": "tauri"
 	},
 	"dependencies": {

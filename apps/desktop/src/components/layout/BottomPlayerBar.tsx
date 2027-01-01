@@ -29,7 +29,10 @@ import { PlayQueueDrawer } from './PlayQueueDrawer'
 import { EqualizerModal } from '../modals/EqualizerModal'
 import { PlaybackExtensionsModal } from '../modals/PlaybackExtensionsModal'
 import { sleepTimerService, type SleepTimerState } from '../../services/sleepTimerService'
-import { getEqualizerSettings } from '../../audio/equalizerSettings'
+import {
+	getEqualizerSettings,
+	isAnyAudioFxActive,
+} from '../../audio/equalizerSettings'
 import { invoke } from '@tauri-apps/api/core'
 import { useTauriEvent } from '../../hooks/useTauriEvent'
 import { openExternalUrl } from '../../utils/openUrl'
@@ -220,15 +223,14 @@ export const BottomPlayerBar: React.FC<BottomPlayerBarProps> = ({
 	}, [])
 
 	const hasActiveExtension = playbackRate !== 1.0 || sleepTimerState.isActive
-	const [equalizerActive, setEqualizerActive] = useState(() => {
-		const s = getEqualizerSettings()
-		return s.enabled || s.vocalEnhancerEnabled || s.spatialSurroundEnabled
-	})
+	const [equalizerActive, setEqualizerActive] = useState(() =>
+		isAnyAudioFxActive(getEqualizerSettings()),
+	)
 
 	useEffect(() => {
 		const handler = (e: any) => {
 			const s = e.detail || getEqualizerSettings()
-			setEqualizerActive(s.enabled || s.vocalEnhancerEnabled || s.spatialSurroundEnabled)
+			setEqualizerActive(isAnyAudioFxActive(s))
 		}
 		window.addEventListener('bbplayer:equalizer-changed', handler)
 		return () =>

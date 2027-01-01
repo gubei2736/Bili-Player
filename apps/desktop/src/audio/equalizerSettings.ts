@@ -30,8 +30,8 @@ export const EQ_PRESETS: EQPreset[] = [
 	{
 		id: 'bass',
 		name: '澎湃低音',
-		gains: [6.0, 5.0, 3.5, 2.0, 0.5, 0, 0, 0, 0, 0],
-		desc: '增强次低频与打击感，适合电音、舞曲与重低音',
+		gains: [4.5, 4.0, 2.5, 1.0, 0, 0, 0.5, 1.0, 1.0, 0.5],
+		desc: '增强次低频与打击感，建议搭配虚拟重低音旋钮获得更强回弹',
 	},
 	{
 		id: 'pop',
@@ -48,7 +48,7 @@ export const EQ_PRESETS: EQPreset[] = [
 	{
 		id: 'rock',
 		name: '摇滚动感',
-		gains: [4.5, 3.5, 2.0, -0.5, -1.5, 1.0, 2.5, 3.5, 4.0, 4.5],
+		gains: [4.0, 3.5, 2.0, -0.5, -1.5, 1.0, 2.5, 3.0, 3.5, 4.0],
 		desc: '增强贝斯、电吉他扫弦与底鼓打击力度',
 	},
 	{
@@ -61,6 +61,15 @@ export const EQ_PRESETS: EQPreset[] = [
 
 export type SpatialDeviceType = 'headphone' | 'speaker'
 export type SpatialHeadphoneMode = 'hrtf' | 'dts' | 'hesuvi' | '8d'
+export type ReverbSpaceType = 'studio' | 'livehouse' | 'hall' | 'lounge'
+export type SoundFlavorSceneId =
+	| 'pure'
+	| 'vocal_poison'
+	| 'livehouse'
+	| 'vinyl_warm'
+	| 'bass_cannon'
+	| 'late_night'
+	| 'custom'
 
 export interface EqualizerSettings {
 	enabled: boolean
@@ -71,6 +80,13 @@ export interface EqualizerSettings {
 	crossfeedEnabled: boolean
 	crossfadeEnabled: boolean
 	crossfadeDuration: number // seconds, default 1.2
+	// 心理声学听感染色配置
+	activeFlavorId: SoundFlavorSceneId
+	psychoBass: number // 0.0 ~ 1.0, 心理声学虚拟重低音弹性
+	tubeWarmth: number // 0.0 ~ 1.0, 电子管偶次谐波温暖染色
+	reverbMix: number // 0.0 ~ 1.0, 真卷积混响空间包裹度
+	reverbSpace: ReverbSpaceType // 卷积空间声学模型
+	dynamicLoudnessEnabled: boolean // 夜间小音量动态等响度补偿 (Fletcher-Munson)
 	// 全景环绕配置
 	spatialSurroundEnabled: boolean
 	spatialDeviceType: SpatialDeviceType
@@ -89,12 +105,151 @@ export const DEFAULT_EQ_SETTINGS: EqualizerSettings = {
 	crossfeedEnabled: false,
 	crossfadeEnabled: true,
 	crossfadeDuration: 1.2,
+	activeFlavorId: 'pure',
+	psychoBass: 0,
+	tubeWarmth: 0,
+	reverbMix: 0,
+	reverbSpace: 'studio',
+	dynamicLoudnessEnabled: false,
 	spatialSurroundEnabled: false,
 	spatialDeviceType: 'headphone',
 	spatialHeadphoneMode: 'dts',
 	spatialSpeakerWidening: 0.6,
 	spatialSpeakerCrossDelay: 0.4,
 	spatial8dSpeed: 12,
+}
+
+export interface SoundFlavorScene {
+	id: Exclude<SoundFlavorSceneId, 'custom'>
+	name: string
+	subtitle: string
+	patch: Partial<EqualizerSettings>
+}
+
+export const SOUND_FLAVOR_SCENES: SoundFlavorScene[] = [
+	{
+		id: 'pure',
+		name: '原汁原味',
+		subtitle: '关闭染色与空间混响',
+		patch: {
+			activeFlavorId: 'pure',
+			enabled: false,
+			presetId: 'flat',
+			gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+			psychoBass: 0,
+			tubeWarmth: 0,
+			reverbMix: 0,
+			vocalEnhancerEnabled: false,
+			dynamicLoudnessEnabled: false,
+		},
+	},
+	{
+		id: 'vocal_poison',
+		name: '女声贴耳毒药',
+		subtitle: 'M/S 中置润泽 · 柔化齿音 · 空气泛音',
+		patch: {
+			activeFlavorId: 'vocal_poison',
+			enabled: true,
+			presetId: 'custom',
+			gains: [0, 0.5, 0.5, 0, 0.5, 1.5, 1.0, 0, 1.5, 2.5],
+			vocalEnhancerEnabled: true,
+			vocalEnhancerIntensity: 3.8,
+			psychoBass: 0.15,
+			tubeWarmth: 0.35,
+			reverbSpace: 'studio',
+			reverbMix: 0.18,
+		},
+	},
+	{
+		id: 'livehouse',
+		name: 'Livehouse 现场',
+		subtitle: '真卷积舞台空间 · 临场鼓点回弹',
+		patch: {
+			activeFlavorId: 'livehouse',
+			enabled: true,
+			presetId: 'custom',
+			gains: [2.0, 2.5, 1.5, 0, -0.5, 0.5, 1.5, 2.0, 2.5, 2.0],
+			vocalEnhancerEnabled: false,
+			psychoBass: 0.45,
+			tubeWarmth: 0.25,
+			reverbSpace: 'livehouse',
+			reverbMix: 0.34,
+		},
+	},
+	{
+		id: 'vinyl_warm',
+		name: '黑胶胆机暖声',
+		subtitle: '偶次谐波电子管醇厚感 · 久听不累',
+		patch: {
+			activeFlavorId: 'vinyl_warm',
+			enabled: true,
+			presetId: 'custom',
+			gains: [1.5, 2.5, 2.0, 1.0, 0.5, 0.5, 0, -0.5, -1.0, -1.5],
+			vocalEnhancerEnabled: true,
+			vocalEnhancerIntensity: 2.8,
+			psychoBass: 0.3,
+			tubeWarmth: 0.65,
+			reverbSpace: 'lounge',
+			reverbMix: 0.2,
+		},
+	},
+	{
+		id: 'bass_cannon',
+		name: '澎湃低音炮',
+		subtitle: '心理声学次低频激励 · 深沉不轰头',
+		patch: {
+			activeFlavorId: 'bass_cannon',
+			enabled: true,
+			presetId: 'custom',
+			gains: [2.5, 3.0, 1.5, -0.5, -0.5, 0, 1.0, 1.5, 2.0, 1.5],
+			vocalEnhancerEnabled: false,
+			psychoBass: 0.78,
+			tubeWarmth: 0.3,
+			reverbSpace: 'studio',
+			reverbMix: 0.14,
+		},
+	},
+	{
+		id: 'late_night',
+		name: '深夜小音量等响',
+		subtitle: 'Fletcher-Munson 等响补偿 · 低音量仍饱满',
+		patch: {
+			activeFlavorId: 'late_night',
+			enabled: true,
+			presetId: 'custom',
+			gains: [1.0, 1.5, 1.0, 0, 0, 0.5, 0.5, 0, 1.0, 1.5],
+			dynamicLoudnessEnabled: true,
+			crossfeedEnabled: true,
+			psychoBass: 0.25,
+			tubeWarmth: 0.4,
+			reverbSpace: 'lounge',
+			reverbMix: 0.18,
+		},
+	},
+]
+
+export const REVERB_SPACE_OPTIONS: Array<{
+	id: ReverbSpaceType
+	name: string
+	desc: string
+}> = [
+	{ id: 'studio', name: '录音棚', desc: '贴耳微润早期反射，人声凝聚清晰' },
+	{ id: 'livehouse', name: 'Livehouse', desc: '紧凑舞台临场反射，乐队与现场感强烈' },
+	{ id: 'hall', name: '音乐厅', desc: '宽广深邃漫射尾音，适合 OST 与纯音乐' },
+	{ id: 'lounge', name: '深夜卧室', desc: '高频柔暗温暖包裹，慵懒松弛耐听' },
+]
+
+export function isAnyAudioFxActive(s: EqualizerSettings): boolean {
+	return Boolean(
+		s.enabled ||
+			s.vocalEnhancerEnabled ||
+			s.crossfeedEnabled ||
+			s.spatialSurroundEnabled ||
+			s.dynamicLoudnessEnabled ||
+			s.psychoBass > 0.01 ||
+			s.tubeWarmth > 0.01 ||
+			s.reverbMix > 0.01,
+	)
 }
 
 const EQ_STORAGE_KEY = 'bbplayer_equalizer_settings_v1'
@@ -192,8 +347,8 @@ export function updateCustomPreset(
 			return { success: false, message: '未找到对应预设' }
 		}
 		const updatedItem: EQPreset = {
-			...current[idx],
-			name: name.trim() || current[idx].name,
+			...current[idx]!,
+			name: name.trim() || current[idx]!.name,
 			gains: [...gains],
 		}
 		current[idx] = updatedItem
